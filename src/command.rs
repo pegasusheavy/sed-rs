@@ -949,6 +949,15 @@ impl Parser {
                     nth = Some(n);
                     continue;
                 }
+                // GNU ends the flags at a CRLF line end (but not at the end
+                // of an `-e` piece, and for no other command).
+                Some('\r') if self.looking_at("\r\n") => {
+                    self.advance();
+                    if self.at_piece_end() {
+                        return err("unknown option to `s'");
+                    }
+                    break;
+                }
                 // GNU allows blanks between flags (`s/a/b/g p`).
                 Some(' ' | '\t') => {}
                 _ => {
@@ -1735,6 +1744,17 @@ mod tests {
         assert!(parse_err(&nested(100_000)).contains("nested"));
         // Depth, not the number of blocks.
         assert!(parse(&"{p}\n".repeat(MAX_DEPTH * 2)).is_ok());
+    }
+
+    #[test]
+    fn substitute_accepts_a_crlf_line_end() {
+        // GNU sed 4.9: only `s` does, and only before a real newline.
+        assert!(parse("s/a/b/\r\np").is_ok());
+        assert!(parse("{s/a/b/g \r\n\r\n}").is_ok());
+        for script in ["s/a/b/\r", "s/a/b/\r;p", "s/a/b/\r\r\n", "p\r\n"] {
+            assert!(parse(script).is_err(), "{script:?}");
+        }
+        assert!(parse_chunks("s/a/b/\r\n", &[7]).is_err());
     }
 
     #[test]

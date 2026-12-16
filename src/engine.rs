@@ -537,7 +537,7 @@ impl Engine {
                 _ => PathBuf::from("."),
             };
             let temp = tempfile::NamedTempFile::new_in(&dir)?;
-            copy_owner_and_mode(&file, &metadata, temp.as_file())?;
+            copy_owner_and_mode(path, &file, &metadata, temp.as_file());
 
             let name = path.display().to_string();
             let mut input = Input::new(
@@ -1271,11 +1271,7 @@ fn backup_name(target: &Path, suffix: &std::ffi::OsStr) -> PathBuf {
 
 /// Give the temporary file the original's permissions and, where
 /// possible, owner (adapted from sd's atomic write).
-fn copy_owner_and_mode(
-    original: &fs::File,
-    metadata: &fs::Metadata,
-    file: &fs::File,
-) -> Result<()> {
+fn copy_owner_and_mode(path: &Path, original: &fs::File, metadata: &fs::Metadata, file: &fs::File) {
     // Owner first: on Linux a chown clears the setuid and setgid bits, so
     // setting the mode afterwards keeps them (as GNU sed does).
     #[cfg(unix)]
@@ -1283,21 +1279,34 @@ fn copy_owner_and_mode(
         use std::os::unix::fs::{MetadataExt, fchown};
         let _ = fchown(file, Some(metadata.uid()), Some(metadata.gid()));
     }
-    // The list before the mode: with one, the mode's group bits are its mask,
-    // and without it they would be the group's own permissions.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        allow(unused_mut, unused_variables)
+    )]
+    let mut permissions = metadata.permissions();
+    // The list before the mode: with one, the mode's group bits are its mask.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    copy_acl(original, file)
-        .map_err(|e| Error::Fatal(format!("couldn't copy the access control list: {e}")))?;
+    if let Err((e, group)) = copy_acl(original, file) {
+        use std::os::unix::fs::PermissionsExt;
+        // Edit the file all the same, as GNU sed does, but don't let the
+        // mask become permissions the group didn't have.
+        eprintln!(
+            "sed: preserving permissions for {}: {}",
+            path.display(),
+            strerror(&e)
+        );
+        permissions.set_mode(permissions.mode() & (!0o070 | (group << 3)));
+    }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = original;
-    file.set_permissions(metadata.permissions()).ok();
-    Ok(())
+    let _ = (path, original);
+    file.set_permissions(permissions).ok();
 }
 
 /// Give `to` the POSIX access control list of `from`, or none if `from` has
-/// none (a new file may have got one from its directory).
+/// none (a new file may have got one from its directory). An error comes with
+/// the permission bits the list gives the owning group.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn copy_acl(from: &fs::File, to: &fs::File) -> io::Result<()> {
+fn copy_acl(from: &fs::File, to: &fs::File) -> std::result::Result<(), (io::Error, u32)> {
     use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
     use rustix::io::Errno;
 
@@ -1305,16 +1314,30 @@ fn copy_acl(from: &fs::File, to: &fs::File) -> io::Result<()> {
     // The kernel's limit for any attribute is 64 KiB.
     let mut acl = vec![0u8; 1 << 16];
     match fgetxattr(from, ACL, &mut acl[..]) {
-        Ok(len) => fsetxattr(to, ACL, &acl[..len], XattrFlags::empty())?,
+        Ok(len) => fsetxattr(to, ACL, &acl[..len], XattrFlags::empty())
+            .map_err(|e| (e.into(), group_permissions(&acl[..len]))),
         Err(Errno::NODATA) => match fremovexattr(to, ACL) {
-            Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
-            Err(e) => return Err(e.into()),
+            Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(()),
+            // The mode, set next, limits what is left of the list.
+            Err(e) => Err((e.into(), 0o7)),
         },
         // No lists on this file system.
-        Err(Errno::OPNOTSUPP | Errno::NOSYS) => {}
-        Err(e) => return Err(e.into()),
+        Err(Errno::OPNOTSUPP | Errno::NOSYS) => Ok(()),
+        Err(e) => Err((e.into(), 0)),
     }
-    Ok(())
+}
+
+/// The owning group's permission bits in an access control list, as Linux
+/// stores it: a 4-byte version, then entries of a 2-byte tag, 2-byte
+/// permissions and a 4-byte ID, all little-endian.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn group_permissions(acl: &[u8]) -> u32 {
+    const OWNING_GROUP: [u8; 2] = [0x04, 0];
+    acl.get(4..)
+        .unwrap_or_default()
+        .chunks_exact(8)
+        .find(|entry| entry[..2] == OWNING_GROUP)
+        .map_or(0, |entry| u32::from(entry[2] & 0o7))
 }
 
 /// The file a symbolic link leads to, for `--follow-symlinks`. As in GNU
@@ -1376,6 +1399,7 @@ type OpenInput<'r> = (Reader<'r>, String, Vec<u8>);
 /// early (see `Input`'s `Drop`).
 enum Reader<'r> {
     Boxed(Box<dyn BufRead + 'r>),
+    #[cfg(unix)]
     Stdin(io::BufReader<fs::File>),
 }
 
@@ -1383,6 +1407,7 @@ impl Reader<'_> {
     fn read_until(&mut self, delimiter: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
         match self {
             Reader::Boxed(r) => r.read_until(delimiter, buf),
+            #[cfg(unix)]
             Reader::Stdin(r) => r.read_until(delimiter, buf),
         }
     }
@@ -3894,6 +3919,8 @@ mod tests {
         let mut buf = [0u8; 256];
         let len = getxattr(&with, ACCESS, &mut buf[..]).unwrap();
         assert_eq!(buf[..len], acl[..]);
+        assert_eq!(group_permissions(&acl), 4);
+        assert_eq!(group_permissions(&[]), 0);
         assert!(getxattr(&without, ACCESS, &mut buf[..]).is_err());
         assert_eq!(std::fs::read_to_string(&with).unwrap(), "2\n");
     }
