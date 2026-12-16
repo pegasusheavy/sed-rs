@@ -2,7 +2,6 @@ use std::io;
 use std::process;
 
 use sed_rs::cli;
-use sed_rs::command;
 use sed_rs::engine;
 use sed_rs::{Error, Result};
 
@@ -41,13 +40,13 @@ fn main() {
 }
 
 fn run(options: &cli::Options) -> Result<i32> {
-    let (script, chunk_ends, files) = options.script_chunks_and_files()?;
+    let (script, files) = options.script_and_files()?;
 
     let mut options = options.clone();
-    options.quiet |= command::script_requests_quiet(&script);
+    options.quiet |= script.requests_quiet();
     options.posix |= std::env::var_os("POSIXLY_CORRECT").is_some();
 
-    let commands = command::parse_chunks(&script, &chunk_ends)?;
+    let commands = script.parse()?;
     let engine = engine::Engine::new(commands, &options)?;
 
     match options.in_place {

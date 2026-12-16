@@ -3,6 +3,8 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
 
+use crate::command::Script;
+
 /// GNU sed's usage line, printed when no script is given.
 pub const USAGE: &str = "Usage: sed [OPTION]... {script-only-if-no-other-script} [input-file]...";
 
@@ -118,9 +120,8 @@ pub struct Options {
 /// One piece of the script given on the command line.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptSource {
-    /// `-e SCRIPT`. Bytes of the argument that aren't UTF-8 are kept (see
-    /// the `raw` module).
-    Expression(String),
+    /// `-e SCRIPT`
+    Expression(OsString),
     /// `-f FILE`
     File(PathBuf),
 }
@@ -138,9 +139,7 @@ pub fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Options, cl
         matches.get_many::<OsString>("expressions"),
         matches.indices_of("expressions"),
     ) {
-        order.extend(
-            indices.zip(values.map(|v| ScriptSource::Expression(crate::raw::decode_os(v)))),
-        );
+        order.extend(indices.zip(values.map(|v| ScriptSource::Expression(v.clone()))));
     }
     if let (Some(values), Some(indices)) = (
         matches.get_many::<PathBuf>("script_files"),
@@ -166,19 +165,11 @@ impl Options {
     /// followed by a newline, so `-e 'a\' -e text` continues the `a` text
     /// into the second script, while a script file is used as it is, with a
     /// newline added only if it lacks a final one.
-    pub fn script_and_files(&self) -> crate::Result<(String, Vec<PathBuf>)> {
-        self.script_chunks_and_files()
-            .map(|(script, _, files)| (script, files))
-    }
-
-    /// [`script_and_files`](Self::script_and_files), plus the char index of
-    /// the newline that ends each `-e` (or positional) script piece, for
-    /// [`command::parse_chunks`](crate::command::parse_chunks).
-    pub fn script_chunks_and_files(&self) -> crate::Result<(String, Vec<usize>, Vec<PathBuf>)> {
+    pub fn script_and_files(&self) -> crate::Result<(Script, Vec<PathBuf>)> {
         let sources: Vec<ScriptSource> = if self.script_order.is_empty() {
             self.expressions
                 .iter()
-                .map(|e| ScriptSource::Expression(crate::raw::decode_os(e)))
+                .map(|e| ScriptSource::Expression(e.clone()))
                 .chain(self.script_files.iter().cloned().map(ScriptSource::File))
                 .collect()
         } else {
@@ -193,7 +184,10 @@ impl Options {
             let mut script = crate::raw::decode_os(first);
             let end = script.chars().count();
             script.push('\n');
-            return Ok((script, vec![end], rest.iter().map(PathBuf::from).collect()));
+            return Ok((
+                Script::from_chunks(script, vec![end]),
+                rest.iter().map(PathBuf::from).collect(),
+            ));
         }
 
         let mut script = String::new();
@@ -204,7 +198,7 @@ impl Options {
                 // `-e 'a\' -e ''` appends an empty line (GNU); a text left
                 // open by a trailing backslash continues into the next -e.
                 ScriptSource::Expression(s) => {
-                    script.push_str(&s);
+                    script.push_str(&crate::raw::decode_os(&s));
                     chunk_ends.push(script.chars().count());
                     script.push('\n');
                 }
@@ -225,8 +219,7 @@ impl Options {
             }
         }
         Ok((
-            script,
-            chunk_ends,
+            Script::from_chunks(script, chunk_ends),
             self.args.iter().map(PathBuf::from).collect(),
         ))
     }
@@ -437,7 +430,7 @@ mod tests {
         assert_eq!(o.in_place.unwrap().as_bytes(), b".\xff");
         assert_eq!(o.args, args(&["f"]));
         match &o.script_order[0] {
-            ScriptSource::Expression(e) => assert_eq!(crate::raw::encode(e), b"s/\xe9/e/"),
+            ScriptSource::Expression(e) => assert_eq!(e.as_bytes(), b"s/\xe9/e/"),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -514,18 +507,19 @@ mod tests {
                 .script_and_files()
                 .unwrap()
                 .0
+                .to_bytes()
         };
         // A file ending in a text continuation ends the text there.
         assert_eq!(
             script(&["-e", "bar"], "a\\\nfoo\\\n"),
-            "a\\\nfoo\\\n\nbar\n"
+            b"a\\\nfoo\\\n\nbar\n"
         );
-        assert_eq!(script(&[], "a\\\n"), "a\\\n\n");
+        assert_eq!(script(&[], "a\\\n"), b"a\\\n\n");
         // An escaped backslash at the end is not a continuation.
-        assert_eq!(script(&[], "a foo\\\\\n"), "a foo\\\\\n");
+        assert_eq!(script(&[], "a foo\\\\\n"), b"a foo\\\\\n");
         // Every -e is a line of its own, even an empty one.
         let o = parse_args(args(&["sed", "-e", "a\\", "-e", ""])).unwrap();
-        assert_eq!(o.script_and_files().unwrap().0, "a\\\n\n");
+        assert_eq!(o.script_and_files().unwrap().0.to_bytes(), b"a\\\n\n");
     }
 
     #[test]
@@ -589,7 +583,7 @@ mod tests {
     fn empty_script_is_accepted() {
         let o = parse_args(args(&["sed", "", "file"])).unwrap();
         let (script, files) = o.script_and_files().unwrap();
-        assert_eq!(script, "\n");
+        assert_eq!(script.to_bytes(), b"\n");
         assert_eq!(files, vec![PathBuf::from("file")]);
     }
 

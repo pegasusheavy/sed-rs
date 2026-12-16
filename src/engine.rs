@@ -12,14 +12,14 @@
 // regexes in Unicode mode, so `.` matches a whole UTF-8 character and
 // invalid bytes pass through untouched.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use regex::bytes::{Captures, Regex, RegexBuilder};
 
-use crate::bre::{parse_control, parse_escape_value, translate_pattern_full};
+use crate::bre::{Syntax, parse_control, parse_escape_value, translate_pattern_full};
 use crate::cli::Options;
 use crate::command::{Address, AddressRange, Command, SedCommand};
 use crate::error::{Error, Result};
@@ -154,6 +154,8 @@ struct SedRegex {
     /// An empty match can't fall inside a UTF-8 character (GNU, for some
     /// patterns): see `bre::Translated::char_steps`.
     char_steps: bool,
+    /// It belongs to an address, not to an `s`.
+    from_address: bool,
 }
 
 pub struct Engine {
@@ -189,6 +191,8 @@ struct State {
     /// Name of the current input file (for the `F` command); "-" for stdin.
     filename: Vec<u8>,
     last_regex: Option<usize>,
+    /// Address regexes that an `s` with an empty regex has used.
+    reused: HashSet<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -228,6 +232,7 @@ impl State {
             range: vec![RangeState::Inactive; num_commands],
             filename: b"-".to_vec(),
             last_regex: None,
+            reused: HashSet::new(),
         }
     }
 }
@@ -367,6 +372,7 @@ impl Engine {
             extended: options.extended_regexp,
             sandbox: options.sandbox,
             null_data: options.null_data,
+            posix: options.posix,
             commands: Vec::new(),
             labels: HashMap::new(),
             regexes: Vec::new(),
@@ -764,10 +770,14 @@ impl Engine {
         match command {
             CompiledCommand::Substitute(sub) => {
                 let regex = self.regex(sub.pattern, state)?;
-                // An empty regex is only known now; as in GNU sed, a missing
-                // group is an error once it matches.
-                if sub.pattern.is_none() && regex.re.is_match(&state.pattern_space) {
-                    check_references(&sub.replacement, &regex.re)?;
+                // An empty regex is only known now. GNU sed checks the group
+                // references when an `s` first reuses a regex of an address
+                // (it recompiles it then); in any other case a missing group
+                // is empty.
+                if let (None, Some(index)) = (sub.pattern, state.last_regex) {
+                    if regex.from_address && state.reused.insert(index) {
+                        check_references(&sub.replacement, &regex.re)?;
+                    }
                 }
                 if let Some(result) = apply_substitution(
                     &regex.re,
@@ -1838,6 +1848,7 @@ struct Compiler {
     extended: bool,
     sandbox: bool,
     null_data: bool,
+    posix: bool,
     commands: Vec<Unresolved>,
     labels: HashMap<String, usize>,
     regexes: Vec<SedRegex>,
@@ -1927,8 +1938,13 @@ impl Compiler {
             }
             return Ok(None);
         }
-        let translated = translate_pattern_full(pattern, self.extended, multiline, self.null_data)
-            .map_err(Error::Parse)?;
+        let syntax = Syntax {
+            extended: self.extended,
+            multiline,
+            null_data: self.null_data,
+            posix: self.posix,
+        };
+        let translated = translate_pattern_full(pattern, syntax).map_err(Error::Parse)?;
         let re = RegexBuilder::new(&translated.regex)
             .case_insensitive(case_insensitive)
             // With -z, GNU's `M` anchors `^`/`$` at NULs, not newlines (and
@@ -1944,6 +1960,7 @@ impl Compiler {
         self.regexes.push(SedRegex {
             re,
             char_steps: translated.char_steps || case_insensitive,
+            from_address: false,
         });
         Ok(Some(self.regexes.len() - 1))
     }
@@ -1978,7 +1995,11 @@ impl Compiler {
                 case_insensitive,
                 multiline,
             } => {
-                CompiledAddress::Regex(self.compile_regex(&pattern, case_insensitive, multiline)?)
+                let regex = self.compile_regex(&pattern, case_insensitive, multiline)?;
+                if let Some(index) = regex {
+                    self.regexes[index].from_address = true;
+                }
+                CompiledAddress::Regex(regex)
             }
             // `N~0` is line N (the parser already says so).
             Address::Step { first, step: 0 } => CompiledAddress::Line(first),
@@ -3710,6 +3731,23 @@ mod tests {
     }
 
     #[test]
+    fn posix_mode_keeps_backslashes_in_brackets() {
+        // GNU sed 4.9 --posix.
+        let posix = |script: &str, input: &str| {
+            let options = Options {
+                posix: true,
+                ..Options::default()
+            };
+            run_with(script, input, options)
+        };
+        assert_eq!(posix(r"s/[\n]/X/g", "a\\nb\n"), "aXXb\n");
+        assert_eq!(posix(r"s/[\x41]/X/g", "\\xA41\n"), "XXAXX\n");
+        assert_eq!(posix(r"s/[\\n]/X/g", "a\\nb\n"), "aXXb\n");
+        assert_eq!(posix(r"s/[\c]/X/g", "\\c\n"), "XX\n");
+        assert_eq!(posix(r"s/\t/X/", "a\tb\n"), "aXb\n");
+    }
+
+    #[test]
     fn large_intervals_of_classes_compile() {
         for class in ["[[:alnum:]]", "[[:print:]]", "[[:alpha:]]", r"\w"] {
             assert_eq!(
@@ -3721,7 +3759,11 @@ mod tests {
 
     #[test]
     fn empty_regex_checks_group_references() {
-        // GNU sed 4.9: an error once the reused regex matches.
+        // GNU sed 4.9: an error if it reuses a regex of an address for the
+        // first time, else the group is empty.
+        assert!(crate::eval(r"/x/p;s//\1/", "ab\n").is_err());
+        assert_eq!(run_sed(r"s/a/a/;s//[\1]/", "ab\n"), "[]b\n");
+        assert_eq!(run_sed(r"/a/s//a/;s//[\1]/", "ab\n"), "[]b\n");
         assert!(crate::eval(r"/a/s//[\1]/", "ab\n").is_err());
         assert!(crate::eval(r"/\(a\)/s//[\2]/", "ab\n").is_err());
         assert_eq!(run_sed(r"/\(a\)/s//[\1]/", "ab\n"), "[a]b\n");

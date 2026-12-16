@@ -76,7 +76,7 @@ pub(crate) fn parse_control(chars: &[char], i: &mut usize) -> Result<Option<u32>
 /// `a\x2a` is `a*`, and `\x5e` is an anchor. Only a backslash inside a
 /// bracket expression is kept literal. Values above 0x7F are bytes, and
 /// neighbouring ones that make up a UTF-8 character become that character.
-fn expand_char_escapes(pattern: &str) -> Result<String, String> {
+fn expand_char_escapes(pattern: &str, posix: bool) -> Result<String, String> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len());
     let mut in_bracket = false;
@@ -85,7 +85,7 @@ fn expand_char_escapes(pattern: &str) -> Result<String, String> {
         let c = chars[i];
         i += 1;
         match (c, chars.get(i).copied()) {
-            ('\\', Some(kind @ ('x' | 'o' | 'd' | 'c'))) => {
+            ('\\', Some(kind @ ('x' | 'o' | 'd' | 'c'))) if !(posix && in_bracket) => {
                 let mut after = i + 1;
                 let value = if kind == 'c' {
                     parse_control(&chars, &mut after)?
@@ -117,7 +117,7 @@ fn expand_char_escapes(pattern: &str) -> Result<String, String> {
             }
             // Any other escape is left alone, both characters of it. In a
             // bracket expression only `\\` is one.
-            ('\\', Some(next)) if !in_bracket || next == '\\' => {
+            ('\\', Some(next)) if !in_bracket || (next == '\\' && !posix) => {
                 out.push(c);
                 out.push(next);
                 i += 1;
@@ -269,7 +269,27 @@ pub(crate) fn translate_pattern_mode(
     multiline: bool,
     null_data: bool,
 ) -> Result<String, String> {
-    translate_pattern_full(pattern, extended, multiline, null_data).map(|t| t.regex)
+    let syntax = Syntax {
+        extended,
+        multiline,
+        null_data,
+        posix: false,
+    };
+    translate_pattern_full(pattern, syntax).map(|t| t.regex)
+}
+
+/// The options that change how a pattern is read.
+#[derive(Clone, Copy)]
+pub(crate) struct Syntax {
+    /// ERE (`-E`) instead of BRE.
+    pub extended: bool,
+    /// The `M` flag.
+    pub multiline: bool,
+    /// `-z`.
+    pub null_data: bool,
+    /// `--posix`: a backslash in a bracket expression is always itself, so
+    /// `[\n]` is a backslash or an `n`.
+    pub posix: bool,
 }
 
 /// A translated pattern.
@@ -289,14 +309,15 @@ pub(crate) struct Translated {
 }
 
 /// [`translate_pattern_mode`], also reporting [`Translated::char_steps`].
-pub(crate) fn translate_pattern_full(
-    pattern: &str,
-    extended: bool,
-    multiline: bool,
-    null_data: bool,
-) -> Result<Translated, String> {
+pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Translated, String> {
+    let Syntax {
+        extended,
+        multiline,
+        null_data,
+        posix,
+    } = syntax;
     const BAD_REPEAT: &str = "Invalid preceding regular expression";
-    let chars: Vec<char> = expand_char_escapes(pattern)?.chars().collect();
+    let chars: Vec<char> = expand_char_escapes(pattern, posix)?.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut i = 0;
     // BRE bookkeeping: `^` anchors and a leading `*` is literal only at the
@@ -428,7 +449,7 @@ pub(crate) fn translate_pattern_full(
             }
             '[' => {
                 let start = i;
-                translate_bracket(&chars, &mut i, &mut out, multiline, null_data)?;
+                translate_bracket(&chars, &mut i, &mut out, syntax)?;
                 if !is_simple_bracket(&chars[start..i]) {
                     char_steps = true;
                 }
@@ -597,7 +618,8 @@ fn is_simple_bracket(bracket: &[char]) -> bool {
 /// POSIX reads a bracket expression differently from the regex crate:
 ///
 /// * A `]` first in the list (after an optional `^`) is a member.
-/// * `[:class:]` becomes its Unicode members (see [`posix_class`]); `[=c=]` and `[.c.]` become the character `c`.
+/// * `[:class:]` becomes its Unicode members (see [`posix_class`]); `[=c=]`
+///   and `[.c.]` become the character `c`.
 /// * A `[` that doesn't open one of those is an ordinary member, and so are
 ///   `&`, `~` and a second `-`, which the regex crate would read as class
 ///   set operators.
@@ -611,8 +633,7 @@ fn translate_bracket(
     chars: &[char],
     i: &mut usize,
     out: &mut String,
-    multiline: bool,
-    null_data: bool,
+    syntax: Syntax,
 ) -> Result<(), String> {
     // The class members, in Rust regex syntax. Bytes that aren't UTF-8
     // never get here: GNU, in a UTF-8 locale, lets no bracket expression
@@ -678,7 +699,8 @@ fn translate_bracket(
             break;
         } else if c == '\\' {
             *i += 1;
-            let next = chars.get(*i).copied();
+            // With --posix a backslash never escapes anything here.
+            let next = chars.get(*i).copied().filter(|_| !syntax.posix);
             match next {
                 Some(e @ ('n' | 't' | 'r' | 'f' | 'v' | 'a')) => {
                     *i += 1;
@@ -745,9 +767,9 @@ fn translate_bracket(
         // A negated class matches one whole character not listed. Bytes that
         // aren't UTF-8 never match it (as `.` doesn't). In multi-line mode
         // it doesn't match a newline.
-        if multiline {
+        if syntax.multiline {
             members.push_str("\\n");
-            if null_data {
+            if syntax.null_data {
                 members.push_str("\\x00");
             }
         }

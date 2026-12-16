@@ -80,7 +80,7 @@ find . -name '*.txt' -print0 | sed -z 's/\n/ /g'
 | `-z`, `--null-data`, `--zero-terminated` | Use NUL (`\0`) as the line separator |
 | `-l N`, `--line-length=N` | Wrap `l` output at `N` columns (default 70; `0` never wraps) |
 | `-u`, `--unbuffered` | Flush output after every line, and read standard input without reading ahead, so a later reader of a shared stdin gets the rest (`sed -u 1q; cat`) |
-| `--posix` | Turn off GNU behaviour that conflicts with POSIX (`N` on the last line quits without printing); so does the `POSIXLY_CORRECT` environment variable |
+| `--posix` | Turn off GNU behaviour that conflicts with POSIX (`N` on the last line quits without printing, and a backslash in a bracket expression is literal, so `[\n]` is `\` or `n`); so does the `POSIXLY_CORRECT` environment variable |
 | `--sandbox` | Reject the `e`, `r`, `w` commands and the `e`/`w` flags of `s` |
 | `--follow-symlinks` | With `-i`, edit the file a symlink points to (by default the symlink is replaced, as in GNU sed) |
 | `-b`, `--binary` | Accepted for compatibility; files are always read as bytes |
@@ -192,8 +192,9 @@ Patterns are translated to Rust [`regex`](https://docs.rs/regex) syntax and matc
 - **Very large intervals can be refused.** One compiled regex may take up to 256 MiB, so a Unicode class repeated thousands of times (`\w\{1,10000\}`) is an error here, while GNU `sed` allows up to 32767.
 - **`\dNNN` needs digits.** A bare `\d` (no digits following) keeps the Rust regex meaning of "any digit"; GNU `sed` matches a `d`.
 - **No locales.** Text is always treated as UTF-8 (bytes that aren't UTF-8 pass through untouched), and `\w`, `[[:alpha:]]` and the other classes cover Unicode, as in GNU `sed` in a UTF-8 locale. `l` shows printable ASCII as it is and every other byte, UTF-8 included, as `\ooo`, as GNU `sed` does. Bytes that aren't UTF-8 are matched only by naming them outside a bracket expression (`\xff`), never by `.` or a bracket expression, as in GNU `sed` in a UTF-8 locale: in a bracket, escaped bytes that form a UTF-8 character stand for it (`[\xc3\xa9]` is `[é]`), a byte that doesn't matches nothing, and such a byte as a range endpoint (`[\x80-\xff]`) is an "Invalid collation character" error.
-- **`--posix` only changes conflicting behaviour.** GNU extensions (`0~2` addresses, the `I` and `M` flags, `T`, `F`, `z`, ...) still work with it; GNU `sed` rejects most of them.
+- **`--posix` only changes conflicting behaviour.** GNU extensions (`0~2` addresses, the `I` and `M` flags, `\w`, `\+`, `\U`, `T`, `F`, `z`, ...) still work with it; GNU `sed` rejects most of them or reads them differently.
 - **Case conversion goes past a NUL byte.** GNU's `\U`, `\L`, `\u` and `\l` stop converting at a NUL in the text.
+- **Blocks nest at most 200 deep.** Deeper `{` nesting is an error.
 - **No `--debug`.** GNU's `--debug` option is not implemented.
 - **Error messages** say what is wrong but not where (GNU adds `-e expression #1, char N:`).
 

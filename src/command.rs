@@ -146,17 +146,56 @@ pub struct SedCommand {
 // Parser
 // ---------------------------------------------------------------------------
 
+/// Parse a sed script.
 pub fn parse(script: &str) -> Result<Vec<SedCommand>> {
-    parse_chunks(&crate::raw::decode(script.as_bytes()), &[])
+    Script::new(script).parse()
 }
 
-/// Parse a script joined from several pieces (`-e` expressions, the
+/// The text of a sed script, with what the parser must know about it beyond
+/// the text: bytes that aren't UTF-8, and where the pieces it was joined
+/// from end. [`Options::script_and_files`](crate::Options::script_and_files)
+/// makes one from the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    /// Decoded as `raw.rs` describes.
+    text: String,
+    chunk_ends: Vec<usize>,
+}
+
+impl Script {
+    /// A script in one piece.
+    pub fn new(text: &str) -> Self {
+        Self::from_chunks(crate::raw::decode(text.as_bytes()), Vec::new())
+    }
+
+    /// A decoded script and its `chunk_ends` (see [`parse_chunks`]).
+    pub(crate) fn from_chunks(text: String, chunk_ends: Vec<usize>) -> Self {
+        Self { text, chunk_ends }
+    }
+
+    /// Parse the script into commands.
+    pub fn parse(&self) -> Result<Vec<SedCommand>> {
+        parse_chunks(&self.text, &self.chunk_ends)
+    }
+
+    /// Whether the script asks for `-n` (see [`script_requests_quiet`]).
+    pub fn requests_quiet(&self) -> bool {
+        script_requests_quiet(&self.text)
+    }
+
+    /// The bytes of the script.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        crate::raw::encode(&self.text)
+    }
+}
+
+/// Parse a decoded script joined from several pieces (`-e` expressions, the
 /// positional script), where `chunk_ends` holds the char index of the
 /// newline that ends each piece. GNU sed treats the end of a piece like the
 /// end of the script in one place: `a`, `i` or `c` there is an error
 /// (`-e a -e p`), while followed by a newline inside a piece it adds an
 /// empty line (`1a` newline `p`).
-pub fn parse_chunks(script: &str, chunk_ends: &[usize]) -> Result<Vec<SedCommand>> {
+pub(crate) fn parse_chunks(script: &str, chunk_ends: &[usize]) -> Result<Vec<SedCommand>> {
     let mut parser = Parser::new(script);
     parser.chunk_ends = chunk_ends.to_vec();
     parser.parse_script()
@@ -210,11 +249,17 @@ fn characters(text: &str) -> Vec<Vec<u8>> {
     out
 }
 
+/// How deep `{` blocks may nest. Blocks are parsed and compiled
+/// recursively, and a stack overflow would kill the process.
+const MAX_DEPTH: usize = 200;
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,
     /// Char indices of the newlines that end script pieces.
     chunk_ends: Vec<usize>,
+    /// How many blocks are open.
+    depth: usize,
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -227,6 +272,7 @@ impl Parser {
             chars: input.chars().collect(),
             pos: 0,
             chunk_ends: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -352,7 +398,12 @@ impl Parser {
 
         let command = match ch {
             '{' => {
+                if self.depth == MAX_DEPTH {
+                    return err(format!("blocks nested more than {MAX_DEPTH} deep"));
+                }
+                self.depth += 1;
                 let block = self.parse_block()?;
+                self.depth -= 1;
                 Command::Block(block)
             }
             '}' => {
@@ -467,9 +518,9 @@ impl Parser {
         let range = if self.consume_if(',') {
             self.skip_spaces();
             let addr2 = if self.consume_if('+') {
-                Address::Following(self.parse_required_number()?)
+                Address::Following(self.parse_address_number())
             } else if self.consume_if('~') {
-                Address::MultipleOf(self.parse_required_number()?)
+                Address::MultipleOf(self.parse_address_number())
             } else {
                 self.parse_address()?
                     .ok_or_else(|| Error::Parse("unexpected `,'".into()))?
@@ -514,7 +565,7 @@ impl Parser {
                 let n = self.parse_number();
                 if self.consume_if('~') {
                     // `N~0` is line N, with the same rules for line 0 (GNU).
-                    Ok(Some(match self.parse_number() {
+                    Ok(Some(match self.parse_address_number() {
                         0 => Address::Line(n),
                         step => Address::Step { first: n, step },
                     }))
@@ -583,12 +634,11 @@ impl Parser {
         n
     }
 
-    fn parse_required_number(&mut self) -> Result<usize> {
-        if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            Ok(self.parse_number())
-        } else {
-            err("expected number")
-        }
+    /// The number after `~` or `+` in an address: blanks may come first, and
+    /// no number at all is 0 (GNU).
+    fn parse_address_number(&mut self) -> usize {
+        self.skip_spaces();
+        self.parse_number()
     }
 
     fn parse_optional_number(&mut self) -> Option<usize> {
@@ -1496,7 +1546,10 @@ mod tests {
                 ..
             }
         ));
-        assert!(parse_err("1,+p").contains("expected number"));
+        // No number is 0, and blanks may come before one (GNU).
+        for script in ["1,+p", "1,~p", "1,+!p", "1,~ 2p", "1,+ 2p", "1~ 2p"] {
+            assert!(parse(script).is_ok(), "{script}");
+        }
     }
 
     #[test]
@@ -1648,6 +1701,16 @@ mod tests {
                 .contains("expected \\ after")
         );
         assert!(parse("$a\\").is_ok());
+    }
+
+    #[test]
+    fn deeply_nested_blocks_are_an_error() {
+        let nested = |n: usize| format!("{}p{}", "{".repeat(n), "}".repeat(n));
+        assert!(crate::eval(&nested(MAX_DEPTH), "a\n").is_ok());
+        assert!(parse_err(&nested(MAX_DEPTH + 1)).contains("nested"));
+        assert!(parse_err(&nested(100_000)).contains("nested"));
+        // Depth, not the number of blocks.
+        assert!(parse(&"{p}\n".repeat(MAX_DEPTH * 2)).is_ok());
     }
 
     #[test]
