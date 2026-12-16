@@ -259,7 +259,7 @@ struct RunCtx {
     /// Readers for the other `R` files, keyed by path, opened before the
     /// first line is read (as in GNU sed). `None` means the file could not
     /// be opened.
-    r_readers: HashMap<PathBuf, Option<io::BufReader<fs::File>>>,
+    r_readers: HashMap<PathBuf, Option<Ending<io::BufReader<fs::File>>>>,
     /// The regexes used so far, between one input and the next.
     regexes: RegexHistory,
     /// An input file could not be read (exit status 2).
@@ -446,9 +446,10 @@ impl Engine {
         for cmd in &self.commands {
             if let CompiledCommand::ReadLine(path) = &cmd.command {
                 if path.as_os_str() != DEV_STDIN {
-                    r_readers
-                        .entry(path.clone())
-                        .or_insert_with(|| fs::File::open(path).ok().map(io::BufReader::new));
+                    r_readers.entry(path.clone()).or_insert_with(|| {
+                        let file = fs::File::open(path).ok()?;
+                        Some(Ending::new(io::BufReader::new(file)))
+                    });
                 }
             }
         }
@@ -474,13 +475,24 @@ impl Engine {
     /// code if one was given, else 2 if an input file couldn't be read,
     /// else 0.
     pub fn run(&self, files: &[PathBuf]) -> Result<i32> {
-        let stdout = io::stdout();
-        self.run_to(files, io::BufWriter::new(stdout.lock()))
+        use io::IsTerminal;
+        let stdout = io::stdout().lock();
+        // At a terminal everything shows as soon as it is written.
+        let unbuffered = self.unbuffered || stdout.is_terminal();
+        let writer = io::BufWriter::new(stdout);
+        self.run_with(files, Output::new(writer, self.delimiter(), unbuffered))
     }
 
     /// [`run`](Self::run), writing to `writer` instead of standard output.
-    pub(crate) fn run_to<W: Write>(&self, files: &[PathBuf], writer: W) -> Result<i32> {
-        let mut out = Output::new(writer, self.delimiter(), self.unbuffered);
+    #[cfg(test)]
+    fn run_to<W: Write>(&self, files: &[PathBuf], writer: W) -> Result<i32> {
+        self.run_with(
+            files,
+            Output::new(writer, self.delimiter(), self.unbuffered),
+        )
+    }
+
+    fn run_with<W: Write>(&self, files: &[PathBuf], mut out: Output<W>) -> Result<i32> {
         let mut ctx = self.open_run(true)?;
 
         let sources: Vec<Source> = if files.is_empty() {
@@ -681,7 +693,8 @@ impl Engine {
         // The files stay open: a pipe, which can't be rewound, goes on, and
         // a file `-i` has replaced since keeps its old contents.
         for reader in ctx.r_readers.values_mut().flatten() {
-            let _ = io::Seek::rewind(reader);
+            let _ = io::Seek::rewind(&mut reader.inner);
+            reader.ended = false;
         }
 
         while let Some(line) = input.read_line()? {
@@ -903,13 +916,14 @@ impl Engine {
             }
 
             CompiledCommand::Next => {
-                // POSIX: with no next line, quit without starting a new
-                // cycle. GNU auto-prints first, as at any end of cycle.
-                if input.is_last()? {
-                    return Ok(Flow::EndCycle);
-                }
+                // Printed before looking for a next line, so at a terminal
+                // it shows before sed waits for one.
                 if !self.quiet {
                     out.pattern(&state.pattern_space, state.chomped)?;
+                }
+                // With no next line, quit without running the rest.
+                if input.is_last()? {
+                    return Ok(Flow::Delete);
                 }
                 self.flush_appends(state, out)?;
                 self.read_next(state, input, false)?;
@@ -1002,11 +1016,9 @@ impl Engine {
                 let line = if path.as_os_str() == DEV_STDIN {
                     input.read_stdin().map_err(|e| read_error(path, &e))?
                 } else if let Some(Some(reader)) = ctx.r_readers.get_mut(path) {
-                    let mut line = Vec::new();
                     reader
-                        .read_until(self.delimiter(), &mut line)
-                        .map_err(|e| read_error(path, &e))?;
-                    split_delimiter(line, self.delimiter())
+                        .read_line(self.delimiter())
+                        .map_err(|e| read_error(path, &e))?
                 } else {
                     None
                 };
@@ -1268,8 +1280,10 @@ fn exit_status(quit: Option<i32>, bad_input: bool) -> i32 {
     if bad_input { 2 } else { quit.unwrap_or(0) }
 }
 
-/// Run `command` with `sh -c` and return its standard output.
+/// Run `command` with `sh -c` and return its standard output. A command ends
+/// at a NUL byte, as the C string GNU sed hands to `popen` does.
 fn run_shell(command: &[u8]) -> Result<Vec<u8>> {
+    let command = command.split(|&b| b == 0).next().unwrap_or_default();
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c");
     #[cfg(unix)]
@@ -1434,26 +1448,73 @@ type RawLine = (Vec<u8>, bool, Vec<u8>);
 /// bytes for `F`.
 type OpenInput<'r> = (Reader<'r>, String, Vec<u8>);
 
-/// The reader of an open input.
-enum Reader<'r> {
-    Boxed(Box<dyn BufRead + 'r>),
-    Stdin(Stdin),
+/// A reader that isn't read again once it has ended, like a C stream, so one
+/// Ctrl-D is enough at a terminal.
+struct Ending<R> {
+    inner: R,
+    ended: bool,
 }
 
-impl Reader<'_> {
-    fn read_until(&mut self, delimiter: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
-        match self {
-            Reader::Boxed(r) => r.read_until(delimiter, buf),
-            Reader::Stdin(r) => r.read_until(delimiter, buf),
+impl<R: BufRead> Ending<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            ended: false,
         }
+    }
+
+    /// The next line, with whether it had the delimiter; `None` at the end.
+    fn read_line(&mut self, delimiter: u8) -> io::Result<Option<(Vec<u8>, bool)>> {
+        if self.ended {
+            return Ok(None);
+        }
+        let mut line = Vec::new();
+        self.inner.read_until(delimiter, &mut line)?;
+        let chomped = line.last() == Some(&delimiter);
+        if chomped {
+            line.pop();
+        } else {
+            self.ended = true;
+            if line.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(Some((line, chomped)))
     }
 
     /// Whether there is more to read, found without using any of it. An
     /// error counts as no: reading on meets it again.
     fn has_more(&mut self) -> bool {
+        while !self.ended {
+            match self.inner.fill_buf() {
+                Ok([]) => self.ended = true,
+                Ok(_) => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        false
+    }
+}
+
+/// The reader of an open input.
+enum Reader<'r> {
+    Boxed(Ending<Box<dyn BufRead + 'r>>),
+    Stdin(Stdin),
+}
+
+impl Reader<'_> {
+    fn read_line(&mut self, delimiter: u8) -> io::Result<Option<(Vec<u8>, bool)>> {
         match self {
-            Reader::Boxed(r) => r.fill_buf().is_ok_and(|b| !b.is_empty()),
-            Reader::Stdin(r) => r.has_more(),
+            Reader::Boxed(r) => r.read_line(delimiter),
+            Reader::Stdin(r) => r.0.borrow_mut().open()?.read_line(delimiter),
+        }
+    }
+
+    fn has_more(&mut self) -> bool {
+        match self {
+            Reader::Boxed(r) => r.has_more(),
+            Reader::Stdin(r) => r.0.borrow_mut().open().is_ok_and(Ending::has_more),
         }
     }
 }
@@ -1465,7 +1526,7 @@ impl Reader<'_> {
 struct Stdin(Rc<RefCell<StdinState>>);
 
 struct StdinState {
-    reader: Option<io::BufReader<StdinFile>>,
+    reader: Option<Ending<io::BufReader<StdinFile>>>,
     /// `-u`: read a byte at a time.
     unbuffered: bool,
     /// Bytes taken from the reader but not used in the end.
@@ -1502,24 +1563,24 @@ impl Stdin {
         })))
     }
 
-    fn read_until(&self, delimiter: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
-        self.0.borrow_mut().open()?.read_until(delimiter, buf)
-    }
-
-    fn has_more(&self) -> bool {
-        self.0
-            .borrow_mut()
-            .open()
-            .is_ok_and(|r| r.fill_buf().is_ok_and(|b| !b.is_empty()))
+    /// For another `-` operand: at a terminal there may be more input after
+    /// a Ctrl-D.
+    fn reopen(&self) {
+        if let Some(reader) = &mut self.0.borrow_mut().reader {
+            reader.ended = false;
+        }
     }
 }
 
 impl StdinState {
-    fn open(&mut self) -> io::Result<&mut io::BufReader<StdinFile>> {
+    fn open(&mut self) -> io::Result<&mut Ending<io::BufReader<StdinFile>>> {
         let capacity = if self.unbuffered { 1 } else { 64 * 1024 };
         Ok(match &mut self.reader {
             Some(reader) => reader,
-            none => none.insert(io::BufReader::with_capacity(capacity, open_stdin()?)),
+            none => none.insert(Ending::new(io::BufReader::with_capacity(
+                capacity,
+                open_stdin()?,
+            ))),
         })
     }
 }
@@ -1531,23 +1592,13 @@ impl Drop for StdinState {
     /// nothing happens.
     fn drop(&mut self) {
         if let Some(reader) = &mut self.reader {
-            let unused = self.unused + reader.buffer().len();
+            let unused = self.unused + reader.inner.buffer().len();
             if unused > 0 {
                 let back = i64::try_from(unused).unwrap_or(i64::MAX);
-                let _ = io::Seek::seek(reader.get_mut(), io::SeekFrom::Current(-back));
+                let _ = io::Seek::seek(reader.inner.get_mut(), io::SeekFrom::Current(-back));
             }
         }
     }
-}
-
-/// A line as read: its data without the delimiter, and whether it had one.
-/// `None` at the end of the input, where nothing was read.
-fn split_delimiter(mut line: Vec<u8>, delimiter: u8) -> Option<(Vec<u8>, bool)> {
-    let chomped = line.last()? == &delimiter;
-    if chomped {
-        line.pop();
-    }
-    Some((line, chomped))
 }
 
 /// Reads lines from a list of sources as one stream, one line ahead, so
@@ -1596,9 +1647,7 @@ impl<'r> Input<'r> {
                 return Ok(Some((data, chomped)));
             }
         }
-        let mut line = Vec::new();
-        self.stdin.read_until(self.delimiter, &mut line)?;
-        Ok(split_delimiter(line, self.delimiter))
+        self.stdin.0.borrow_mut().open()?.read_line(self.delimiter)
     }
 
     /// The next raw line from whichever source still has one.
@@ -1609,10 +1658,9 @@ impl<'r> Input<'r> {
     fn fetch(&mut self, probing: bool) -> Result<Option<RawLine>> {
         loop {
             if let Some((reader, name, name_bytes)) = &mut self.current {
-                let mut buf = Vec::new();
-                let n = match reader.read_until(self.delimiter, &mut buf) {
-                    Ok(n) => n,
-                    Err(_) if probing => 0,
+                let line = match reader.read_line(self.delimiter) {
+                    Ok(line) => line,
+                    Err(_) if probing => None,
                     Err(e) => {
                         return Err(Error::Fatal(format!(
                             "read error on {name}: {}",
@@ -1620,9 +1668,7 @@ impl<'r> Input<'r> {
                         )));
                     }
                 };
-                // After an error there may be part of a line.
-                buf.truncate(n);
-                if let Some((data, chomped)) = split_delimiter(buf, self.delimiter) {
+                if let Some((data, chomped)) = line {
                     return Ok(Some((data, chomped, name_bytes.clone())));
                 }
                 self.current = None;
@@ -1630,11 +1676,12 @@ impl<'r> Input<'r> {
             match self.sources.pop_front() {
                 None => return Ok(None),
                 Some(Source::Stdin) => {
+                    self.stdin.reopen();
                     self.current =
                         Some((Reader::Stdin(self.stdin.clone()), "-".into(), b"-".to_vec()));
                 }
                 Some(Source::Reader(reader, name, bytes)) => {
-                    self.current = Some((Reader::Boxed(reader), name, bytes));
+                    self.current = Some((Reader::Boxed(Ending::new(reader)), name, bytes));
                 }
                 Some(Source::Path(path, true)) => {
                     self.sources
@@ -1643,7 +1690,7 @@ impl<'r> Input<'r> {
                 Some(Source::Path(path, false)) => match fs::File::open(&path) {
                     Ok(file) => {
                         self.current = Some((
-                            Reader::Boxed(Box::new(io::BufReader::new(file))),
+                            Reader::Boxed(Ending::new(Box::new(io::BufReader::new(file)))),
                             path.display().to_string(),
                             raw::path_bytes(&path),
                         ));
@@ -4016,6 +4063,39 @@ mod tests {
         let script = format!("1e echo x > '{0}'\n2R {0}", late.display());
         assert_eq!(run_sed(&script, "a\nb\n"), "a\nb\n");
         assert!(late.exists());
+    }
+
+    #[test]
+    fn readers_are_not_read_again_after_the_end() {
+        // A terminal, where each Ctrl-D ends only one read.
+        struct Terminal(Vec<&'static [u8]>);
+        impl Read for Terminal {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    panic!("read after the end");
+                }
+                let chunk = self.0.remove(0);
+                buf[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+        for script in ["p", "$p", "N", "$!N", "n"] {
+            for chunks in [vec![&b"x\n"[..], b"y\n", b""], vec![b"x\n", b"y", b""]] {
+                let engine =
+                    Engine::new(command::parse(script).unwrap(), &Options::default()).unwrap();
+                engine
+                    .process_stream(io::BufReader::new(Terminal(chunks)), &mut Vec::new())
+                    .unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executed_commands_end_at_a_nul() {
+        // GNU sed 4.9
+        assert_eq!(run_sed_bytes("s/a/echo a/e", b"a\0b\nc\n"), b"a\nc\n");
+        assert_eq!(run_sed_bytes("1e", b"echo k\0b\n"), b"k\n");
     }
 
     #[test]
