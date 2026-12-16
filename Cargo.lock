@@ -261,6 +261,7 @@ version = "3.0.0"
 dependencies = [
  "clap",
  "regex",
+ "rustix",
  "tempfile",
  "thiserror",
 ]

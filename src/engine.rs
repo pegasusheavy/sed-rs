@@ -466,7 +466,7 @@ impl Engine {
                     if p.as_os_str() == "-" {
                         Source::Stdin
                     } else {
-                        Source::Path(p.clone())
+                        Source::Path(p.clone(), self.follow_symlinks)
                     }
                 })
                 .collect()
@@ -509,6 +509,13 @@ impl Engine {
         let mut ctx = self.open_run(false)?;
         let mut quit = None;
         for path in files {
+            // Without --follow-symlinks a symlink is replaced by the edited
+            // file, as in GNU sed; with it, the file it points to is edited.
+            let path = &if self.follow_symlinks {
+                follow_symlink(path)?
+            } else {
+                path.clone()
+            };
             let file = match fs::File::open(path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -516,13 +523,6 @@ impl Engine {
                     ctx.bad_input = true;
                     continue;
                 }
-            };
-            // Without --follow-symlinks a symlink is replaced by the edited
-            // file, as in GNU sed; with it, the file it points to is edited.
-            let target = if self.follow_symlinks {
-                fs::canonicalize(path)?
-            } else {
-                path.clone()
             };
             let metadata = file.metadata()?;
             if !metadata.is_file() {
@@ -532,12 +532,12 @@ impl Engine {
                 )));
             }
 
-            let dir = match target.parent() {
+            let dir = match path.parent() {
                 Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
                 _ => PathBuf::from("."),
             };
             let temp = tempfile::NamedTempFile::new_in(&dir)?;
-            copy_owner_and_mode(&metadata, temp.as_file());
+            copy_owner_and_mode(&file, &metadata, temp.as_file())?;
 
             let name = path.display().to_string();
             let mut input = Input::new(
@@ -559,16 +559,16 @@ impl Engine {
             }
 
             if !backup_suffix.is_empty() {
-                let backup = dir.join(backup_name(&target, backup_suffix));
-                fs::rename(&target, &backup).map_err(|e| {
+                let backup = dir.join(backup_name(path, backup_suffix));
+                fs::rename(path, &backup).map_err(|e| {
                     Error::Fatal(format!(
                         "cannot rename {}: {}",
-                        target.display(),
+                        path.display(),
                         strerror(&e)
                     ))
                 })?;
             }
-            temp.persist(&target)?;
+            temp.persist(path)?;
 
             if quit.is_some() {
                 break;
@@ -1271,7 +1271,11 @@ fn backup_name(target: &Path, suffix: &std::ffi::OsStr) -> PathBuf {
 
 /// Give the temporary file the original's permissions and, where
 /// possible, owner (adapted from sd's atomic write).
-fn copy_owner_and_mode(metadata: &fs::Metadata, file: &fs::File) {
+fn copy_owner_and_mode(
+    original: &fs::File,
+    metadata: &fs::Metadata,
+    file: &fs::File,
+) -> Result<()> {
     // Owner first: on Linux a chown clears the setuid and setgid bits, so
     // setting the mode afterwards keeps them (as GNU sed does).
     #[cfg(unix)]
@@ -1279,7 +1283,64 @@ fn copy_owner_and_mode(metadata: &fs::Metadata, file: &fs::File) {
         use std::os::unix::fs::{MetadataExt, fchown};
         let _ = fchown(file, Some(metadata.uid()), Some(metadata.gid()));
     }
+    // The list before the mode: with one, the mode's group bits are its mask,
+    // and without it they would be the group's own permissions.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    copy_acl(original, file)
+        .map_err(|e| Error::Fatal(format!("couldn't copy the access control list: {e}")))?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = original;
     file.set_permissions(metadata.permissions()).ok();
+    Ok(())
+}
+
+/// Give `to` the POSIX access control list of `from`, or none if `from` has
+/// none (a new file may have got one from its directory).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn copy_acl(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
+    use rustix::io::Errno;
+
+    const ACL: &str = "system.posix_acl_access";
+    // The kernel's limit for any attribute is 64 KiB.
+    let mut acl = vec![0u8; 1 << 16];
+    match fgetxattr(from, ACL, &mut acl[..]) {
+        Ok(len) => fsetxattr(to, ACL, &acl[..len], XattrFlags::empty())?,
+        Err(Errno::NODATA) => match fremovexattr(to, ACL) {
+            Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
+            Err(e) => return Err(e.into()),
+        },
+        // No lists on this file system.
+        Err(Errno::OPNOTSUPP | Errno::NOSYS) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// The file a symbolic link leads to, for `--follow-symlinks`. As in GNU
+/// sed only the last component is followed, and the result is the name `F`
+/// prints: `d/link` to `../a` is `d/../a`.
+fn follow_symlink(path: &Path) -> Result<PathBuf> {
+    // Linux gives up after as many.
+    const MAX_LINKS: usize = 40;
+    let fail = |path: &Path, e: &io::Error| {
+        let (path, e) = (path.display(), strerror(e));
+        Error::Fatal(format!("couldn't readlink {path}: {e}"))
+    };
+    let mut current = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        let metadata = fs::symlink_metadata(&current).map_err(|e| fail(&current, &e))?;
+        if !metadata.file_type().is_symlink() {
+            return Ok(current);
+        }
+        let target = fs::read_link(&current).map_err(|e| fail(&current, &e))?;
+        // An absolute target replaces the whole path.
+        current = current.parent().unwrap_or(Path::new("")).join(target);
+    }
+    Err(Error::Fatal(format!(
+        "couldn't follow symlink {}: Too many levels of symbolic links",
+        path.display()
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,7 +1349,9 @@ fn copy_owner_and_mode(metadata: &fs::Metadata, file: &fs::File) {
 
 enum Source<'r> {
     Stdin,
-    Path(PathBuf),
+    /// A file, and whether to follow a symbolic link by name
+    /// (`--follow-symlinks`).
+    Path(PathBuf, bool),
     /// A reader, its name for messages, and its name for `F` (as bytes).
     Reader(Box<dyn BufRead + 'r>, String, Vec<u8>),
 }
@@ -1433,7 +1496,11 @@ impl<'r> Input<'r> {
                 Some(Source::Reader(reader, name, bytes)) => {
                     self.current = Some((Reader::Boxed(reader), name, bytes));
                 }
-                Some(Source::Path(path)) => match fs::File::open(&path) {
+                Some(Source::Path(path, true)) => {
+                    self.sources
+                        .push_front(Source::Path(follow_symlink(&path)?, false));
+                }
+                Some(Source::Path(path, false)) => match fs::File::open(&path) {
                     Ok(file) => {
                         self.current = Some((
                             Reader::Boxed(Box::new(io::BufReader::new(file))),
@@ -3759,6 +3826,76 @@ mod tests {
         assert_eq!(run_sed("1e echo a\\necho b", "x\n"), "a\nb\nx\n");
         assert_eq!(run_sed("1e\\\necho a", "x\n"), "a\nx\n");
         assert_eq!(run_sed("1e echo a }", "x\n"), "a }\nx\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_symlinks_names_the_target() {
+        // GNU sed 4.9: `F` prints the name the link leads to.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        temp_file(dir.path(), "real", "x\n");
+        std::fs::create_dir(at("d")).unwrap();
+        symlink("../real", at("d/link")).unwrap();
+        symlink("d/link", at("link2")).unwrap();
+        symlink("missing", at("dangling")).unwrap();
+        symlink("loop", at("loop")).unwrap();
+        let options = Options {
+            follow_symlinks: true,
+            ..Options::default()
+        };
+        let engine = engine_with("F", options).unwrap();
+        let resolved = at("d/../real");
+        let expected = format!("{}\nx\n", resolved.display());
+        let mut out = Vec::new();
+        assert_eq!(engine.run_to(&[at("link2")], &mut out).unwrap(), 0);
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+        engine.run_in_place(&[at("link2")], "").unwrap();
+        assert_eq!(std::fs::read_to_string(at("real")).unwrap(), expected);
+        for name in ["dangling", "loop", "nothing"] {
+            assert!(engine.run_to(&[at(name)], Vec::new()).is_err(), "{name}");
+            assert!(engine.run_in_place(&[at(name)], "").is_err(), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn in_place_keeps_access_control_lists() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        const ACCESS: &str = "system.posix_acl_access";
+        const DEFAULT: &str = "system.posix_acl_default";
+        // user::rw-, user:12345:rw-, group::r--, mask::rw-, other::---
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 6, 12345),
+            (0x04, 4, u32::MAX),
+            (0x10, 6, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let with = temp_file(dir.path(), "with", "1\n");
+        let without = temp_file(dir.path(), "without", "1\n");
+        if setxattr(&with, ACCESS, &acl, XattrFlags::empty()).is_err() {
+            // This file system has no such lists.
+            return;
+        }
+        // New files in the directory, such as the temporary one, get a list.
+        setxattr(dir.path(), DEFAULT, &acl, XattrFlags::empty()).unwrap();
+        let engine = engine_with("s/1/2/", Options::default()).unwrap();
+        engine
+            .run_in_place(&[with.clone(), without.clone()], "")
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let len = getxattr(&with, ACCESS, &mut buf[..]).unwrap();
+        assert_eq!(buf[..len], acl[..]);
+        assert!(getxattr(&without, ACCESS, &mut buf[..]).is_err());
+        assert_eq!(std::fs::read_to_string(&with).unwrap(), "2\n");
     }
 
     #[test]

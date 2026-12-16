@@ -29,6 +29,10 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 thiserror = "2"
 tempfile = "3"
 
+# Access control lists are kept by `-i`.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [profile.release]
 opt-level = 3
 lto = true
