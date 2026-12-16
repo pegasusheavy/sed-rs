@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 use std::process;
 
 use sed_rs::cli;
@@ -15,9 +15,13 @@ fn main() {
         Err(e) => {
             // `--help` and `--version` print to stdout and succeed; any
             // other command-line error is a usage error (status 1).
-            let code = if e.use_stderr() { 1 } else { 0 };
-            let _ = e.print();
-            process::exit(code);
+            let printed = e.print().and_then(|()| io::stdout().flush());
+            process::exit(match printed {
+                _ if e.use_stderr() => 1,
+                Ok(()) => 0,
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => BROKEN_PIPE_STATUS,
+                Err(_) => 4,
+            });
         }
     };
 
@@ -29,11 +33,11 @@ fn main() {
             BROKEN_PIPE_STATUS
         }
         Err(Error::Usage(msg)) => {
-            eprintln!("{msg}");
+            let _ = writeln!(io::stderr(), "{msg}");
             1
         }
         Err(e) => {
-            eprintln!("sed: {e}");
+            let _ = writeln!(io::stderr(), "sed: {e}");
             e.exit_code()
         }
     };

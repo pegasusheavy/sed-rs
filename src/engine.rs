@@ -353,6 +353,12 @@ impl<W: Write> Output<W> {
     }
 }
 
+/// Report a problem that doesn't end the run. Unlike `eprintln!`, this
+/// doesn't panic when standard error can't be written.
+fn warn(message: std::fmt::Arguments) {
+    let _ = writeln!(io::stderr(), "sed: {message}");
+}
+
 /// An I/O error message without Rust's " (os error N)" suffix, the way C's
 /// `strerror` (and so GNU sed) prints it.
 fn strerror(e: &io::Error) -> String {
@@ -432,6 +438,8 @@ impl Engine {
                 "/dev/stdout" if stdout_is_output => (Box::new(io::sink()), true),
                 "/dev/stdout" => (Box::new(io::stdout()), false),
                 "/dev/stderr" => (Box::new(io::stderr()), false),
+                // Not opened by name: that would empty a redirected file.
+                DEV_STDIN => (Box::new(StdinWriter), false),
                 path => {
                     let file = fs::File::create(raw::to_os_string(path)).map_err(|e| {
                         Error::Fatal(format!("couldn't open file {path}: {}", strerror(&e)))
@@ -556,7 +564,11 @@ impl Engine {
             let file = match fs::File::open(path) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("sed: can't read {}: {}", path.display(), strerror(&e));
+                    warn(format_args!(
+                        "can't read {}: {}",
+                        path.display(),
+                        strerror(&e)
+                    ));
                     ctx.bad_input = true;
                     continue;
                 }
@@ -1323,29 +1335,44 @@ fn backup_name(target: &Path, suffix: &std::ffi::OsStr) -> PathBuf {
 /// Give the temporary file the original's permissions and, where
 /// possible, owner (adapted from sd's atomic write).
 fn copy_owner_and_mode(path: &Path, original: &fs::File, metadata: &fs::Metadata, file: &fs::File) {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut permissions = metadata.permissions();
     // Owner first: on Linux a chown clears the setuid and setgid bits, so
     // setting the mode afterwards keeps them (as GNU sed does).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, fchown};
-        let _ = fchown(file, Some(metadata.uid()), Some(metadata.gid()));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        let (uid, gid) = (metadata.uid(), metadata.gid());
+        // Only root can give a file away, but its owner can give it to any
+        // group they are in.
+        if fchown(file, Some(uid), Some(gid)).is_err() {
+            let _ = fchown(file, None, Some(gid));
+        }
+        // Don't let another owner or group have what was meant for the
+        // original one: the group's members were among "others" before.
+        let (new_uid, new_gid) = file
+            .metadata()
+            .map_or((None, None), |m| (Some(m.uid()), Some(m.gid())));
+        let mut mode = permissions.mode();
+        if new_uid != Some(uid) {
+            mode &= !0o4000;
+        }
+        if new_gid != Some(gid) {
+            mode &= !0o2070 | ((mode & 0o007) << 3);
+        }
+        permissions.set_mode(mode);
     }
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android")),
-        allow(unused_mut, unused_variables)
-    )]
-    let mut permissions = metadata.permissions();
     // The list before the mode: with one, the mode's group bits are its mask.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Err((e, group)) = copy_acl(original, file) {
         use std::os::unix::fs::PermissionsExt;
         // Edit the file all the same, as GNU sed does, but don't let the
         // mask become permissions the group didn't have.
-        eprintln!(
-            "sed: preserving permissions for {}: {}",
+        warn(format_args!(
+            "preserving permissions for {}: {}",
             path.display(),
             strerror(&e)
-        );
+        ));
         permissions.set_mode(permissions.mode() & (!0o070 | (group << 3)));
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -1448,10 +1475,25 @@ type RawLine = (Vec<u8>, bool, Vec<u8>);
 /// bytes for `F`.
 type OpenInput<'r> = (Reader<'r>, String, Vec<u8>);
 
+/// `w /dev/stdin`: as in GNU sed, an error once something is written.
+struct StdinWriter;
+
+impl Write for StdinWriter {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("couldn't write to /dev/stdin"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A reader that isn't read again once it has ended, like a C stream, so one
 /// Ctrl-D is enough at a terminal.
 struct Ending<R> {
     inner: R,
+    /// Something has been read from it.
+    started: bool,
     ended: bool,
 }
 
@@ -1459,6 +1501,7 @@ impl<R: BufRead> Ending<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
+            started: false,
             ended: false,
         }
     }
@@ -1469,7 +1512,9 @@ impl<R: BufRead> Ending<R> {
             return Ok(None);
         }
         let mut line = Vec::new();
-        self.inner.read_until(delimiter, &mut line)?;
+        let result = self.inner.read_until(delimiter, &mut line);
+        self.started |= !line.is_empty();
+        result?;
         let chomped = line.last() == Some(&delimiter);
         if chomped {
             line.pop();
@@ -1488,7 +1533,10 @@ impl<R: BufRead> Ending<R> {
         while !self.ended {
             match self.inner.fill_buf() {
                 Ok([]) => self.ended = true,
-                Ok(_) => return true,
+                Ok(_) => {
+                    self.started = true;
+                    return true;
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
@@ -1515,6 +1563,14 @@ impl Reader<'_> {
         match self {
             Reader::Boxed(r) => r.has_more(),
             Reader::Stdin(r) => r.0.borrow_mut().open().is_ok_and(Ending::has_more),
+        }
+    }
+
+    /// Whether anything has been read from it yet.
+    fn started(&self) -> bool {
+        match self {
+            Reader::Boxed(r) => r.started,
+            Reader::Stdin(r) => r.0.borrow().reader.as_ref().is_some_and(|r| r.started),
         }
     }
 }
@@ -1653,14 +1709,16 @@ impl<'r> Input<'r> {
     /// The next raw line from whichever source still has one.
     ///
     /// `probing` is set when the line is only read ahead to answer "is this
-    /// the last line?" (`$`, `n`, `N`). As in GNU sed, a read error then
-    /// makes the source count as empty instead of ending the run.
+    /// the last line?" (`$`, `n`, `N`). As in GNU sed, a source that can't
+    /// be read at all (a directory) then counts as empty instead of ending
+    /// the run. An error part way through one is never passed over: `-i`
+    /// would replace the file with what was read so far.
     fn fetch(&mut self, probing: bool) -> Result<Option<RawLine>> {
         loop {
             if let Some((reader, name, name_bytes)) = &mut self.current {
                 let line = match reader.read_line(self.delimiter) {
                     Ok(line) => line,
-                    Err(_) if probing => None,
+                    Err(_) if probing && !reader.started() => None,
                     Err(e) => {
                         return Err(Error::Fatal(format!(
                             "read error on {name}: {}",
@@ -1696,7 +1754,11 @@ impl<'r> Input<'r> {
                         ));
                     }
                     Err(e) => {
-                        eprintln!("sed: can't read {}: {}", path.display(), strerror(&e));
+                        warn(format_args!(
+                            "can't read {}: {}",
+                            path.display(),
+                            strerror(&e)
+                        ));
                         self.bad_input = true;
                     }
                 },
@@ -4088,6 +4150,34 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn read_error_part_way_is_not_the_end() {
+        // Lines, then an error, as from a failing disk.
+        struct Failing(usize);
+        impl Read for Failing {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("failed"));
+                }
+                self.0 -= 1;
+                buf[..4].copy_from_slice(b"a\nb\n");
+                Ok(4)
+            }
+        }
+        for script in ["p", "$d", "$!N;P;D", ":a;N;$!ba", "n", "$!n"] {
+            let engine = engine_with(script, Options::default()).unwrap();
+            let result = engine.process_stream(io::BufReader::new(Failing(2)), &mut Vec::new());
+            assert!(result.is_err(), "{script}");
+        }
+    }
+
+    #[test]
+    fn stdin_is_not_a_file_to_write_to() {
+        assert_eq!(run_sed("9w /dev/stdin", "a\n"), "a\n");
+        let engine = engine_with("w /dev/stdin", Options::default()).unwrap();
+        assert!(engine.process_stream(&b"a\n"[..], &mut Vec::new()).is_err());
     }
 
     #[cfg(unix)]
