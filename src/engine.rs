@@ -109,6 +109,8 @@ enum CompiledCommand {
     BranchIfSub(Option<usize>),
     BranchIfNotSub(Option<usize>),
     ReadFile(PathBuf),
+    /// `0rFILE`: the file goes before the first line.
+    InsertFile(PathBuf),
     ReadLine(PathBuf),
     /// Index into `Engine::wfiles`.
     WriteFile(usize),
@@ -1012,6 +1014,7 @@ impl Engine {
             CompiledCommand::ReadFile(path) => {
                 state.append_queue.push(Appended::File(path.clone()));
             }
+            CompiledCommand::InsertFile(path) => write_file_to(path, out)?,
             CompiledCommand::WriteFile(w) => {
                 self.write_to(ctx, *w, out, &state.pattern_space, state.chomped)?;
             }
@@ -1261,16 +1264,10 @@ impl Engine {
                 // As read: GNU adds no delimiter, now or before what follows.
                 Appended::Line(line, false) => out.raw(&line)?,
                 // A file that can't be opened is ignored (POSIX), though GNU
-                // still ends an unterminated last line. One that can't be
-                // read, such as a directory, is an error.
+                // still ends an unterminated last line.
                 Appended::File(path) => {
                     out.terminate()?;
-                    if let Ok(mut file) = fs::File::open(&path) {
-                        let mut content = Vec::new();
-                        file.read_to_end(&mut content)
-                            .map_err(|e| read_error(&path, &e))?;
-                        out.raw(&content)?;
-                    }
+                    write_file_to(&path, out)?;
                 }
             }
         }
@@ -1283,6 +1280,18 @@ fn branch(target: Option<usize>) -> Flow {
         Some(t) => Flow::Jump(t),
         None => Flow::EndCycle,
     }
+}
+
+/// Copy a file for `r`. A missing one is skipped, but one that can't be read,
+/// such as a directory, is an error.
+fn write_file_to<W: Write>(path: &Path, out: &mut Output<W>) -> Result<()> {
+    if let Ok(mut file) = fs::File::open(path) {
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)
+            .map_err(|e| read_error(path, &e))?;
+        out.raw(&content)?;
+    }
+    Ok(())
 }
 
 /// The exit status: 2 if an input file couldn't be read (GNU reports that
@@ -2241,6 +2250,23 @@ impl Compiler {
                 }
                 Command::BranchIfNotSub(Some(label)) => {
                     self.push_branch(cmd.address, CompiledCommand::BranchIfNotSub(None), label)?;
+                }
+                Command::ReadFile(file)
+                    if matches!(
+                        cmd.address,
+                        AddressRange::Single {
+                            addr: Address::Line(0),
+                            ..
+                        }
+                    ) =>
+                {
+                    self.check_sandbox()?;
+                    let first = CompiledAddressRange {
+                        kind: CompiledAddressKind::Single(CompiledAddress::Line(1)),
+                        negated: false,
+                    };
+                    let path = PathBuf::from(raw::to_os_string(&file));
+                    self.push(first, CompiledCommand::InsertFile(path));
                 }
                 other => {
                     let addr = self.compile_address_range(cmd.address)?;
@@ -4171,6 +4197,46 @@ mod tests {
             let result = engine.process_stream(io::BufReader::new(Failing(2)), &mut Vec::new());
             assert!(result.is_err(), "{script}");
         }
+    }
+
+    #[test]
+    fn decoded_backslash_escapes_the_next_decoded_character() {
+        // GNU sed 4.9
+        for (pattern, expected) in [
+            (r"\x5c\x64", r"5\Y\a"),
+            (r"\x5c\x61", r"5\d\Y"),
+            (r"\x5c\d", r"5\Y\a"),
+            (r"\x5c\x5cd", r"5Y\a"),
+            (r"\x5c\\\x61", r"5\dY"),
+            (r"\x5c\x5c\x64", r"5Y\a"),
+        ] {
+            assert_eq!(
+                run_sed(&format!("s/{pattern}/Y/"), "5\\d\\a\n"),
+                format!("{expected}\n"),
+                "{pattern}"
+            );
+        }
+        assert_eq!(run_sed(r"s/\x5c\t/Y/", "a\tb\n"), "aYb\n");
+    }
+
+    #[test]
+    fn read_before_the_first_line() {
+        // GNU sed 4.9
+        let dir = tempfile::tempdir().unwrap();
+        let header = temp_file(dir.path(), "header", "H");
+        let (f, g) = (
+            temp_file(dir.path(), "f", "a\nb\n"),
+            temp_file(dir.path(), "g", "c\n"),
+        );
+        let header = header.display();
+        let run = |script: &str| run_sed(script, "a\nb\n");
+        assert_eq!(run(&format!("0r{header}")), "Ha\nb\n");
+        assert_eq!(run(&format!("1d;0r{header}")), "b\n");
+        assert_eq!(run(&format!("0r{header}\nd")), "H");
+        let engine = engine_with(&format!("0r{header}"), Options::default()).unwrap();
+        engine.run_in_place(&[f.clone(), g.clone()], "").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "Ha\nb\n");
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "Hc\n");
     }
 
     #[test]

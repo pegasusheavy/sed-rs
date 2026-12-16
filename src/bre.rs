@@ -70,6 +70,31 @@ pub(crate) fn parse_control(chars: &[char], i: &mut usize) -> Result<Option<u32>
     Ok(Some(v))
 }
 
+/// The decoded text of a pattern, outside its bracket expressions.
+#[derive(Default)]
+struct Decoded {
+    out: String,
+    /// `out` ends with a backslash that escapes whatever comes next: one
+    /// that was itself decoded (`\x5c`), or that such a one left over.
+    escaping: bool,
+}
+
+impl Decoded {
+    /// Add a character as the regex parser is to see it. An escaped letter
+    /// isn't decoded a second time: `\x5cn` is an escaped `n`, not a newline.
+    fn push(&mut self, c: char) {
+        if self.escaping {
+            self.escaping = false;
+            if "afnrtvxodc".contains(c) {
+                self.out.pop();
+            }
+        } else if c == '\\' {
+            self.escaping = true;
+        }
+        self.out.push(c);
+    }
+}
+
 /// Replace the `\xHH`, `\oNNN`, `\dNNN` and `\cX` escapes of a pattern with
 /// the characters they stand for. As in GNU sed this happens before the
 /// pattern is read as a regex, so the character has its usual meaning there:
@@ -78,7 +103,7 @@ pub(crate) fn parse_control(chars: &[char], i: &mut usize) -> Result<Option<u32>
 /// neighbouring ones that make up a UTF-8 character become that character.
 fn expand_char_escapes(pattern: &str, posix: bool) -> Result<String, String> {
     let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::with_capacity(pattern.len());
+    let mut decoded = Decoded::default();
     let mut in_bracket = false;
     let mut i = 0;
     while i < chars.len() {
@@ -93,33 +118,54 @@ fn expand_char_escapes(pattern: &str, posix: bool) -> Result<String, String> {
                     parse_escape_value(kind, &chars, &mut after)
                 };
                 match value.and_then(|v| u8::try_from(v).ok()) {
-                    Some(b'\\') if in_bracket => out.push_str("\\\\"),
-                    Some(b'\\') => {
-                        // It escapes what follows, but isn't itself decoded
-                        // again: `\x5cn` is an escaped `n`, not a newline.
-                        match chars.get(after) {
-                            Some(&c) if "afnrtvxodc".contains(c) => {
-                                out.push(c);
-                                after += 1;
-                            }
-                            _ => out.push('\\'),
+                    Some(b'\\') if in_bracket => decoded.out.push_str("\\\\"),
+                    Some(b) => {
+                        let c = if b.is_ascii() {
+                            char::from(b)
+                        } else {
+                            crate::raw::raw_char(b)
+                        };
+                        if in_bracket {
+                            decoded.out.push(c);
+                        } else {
+                            decoded.push(c);
                         }
                     }
-                    Some(b) if b.is_ascii() => out.push(char::from(b)),
-                    Some(b) => out.push(crate::raw::raw_char(b)),
+                    // With no value the letter stands for itself.
+                    None if decoded.escaping => {
+                        decoded.push(if kind == 'c' { '\\' } else { kind });
+                        after = i + 1;
+                    }
                     None => {
-                        out.push(c);
-                        out.push(kind);
+                        decoded.out.push(c);
+                        decoded.out.push(kind);
                         after = i + 1;
                     }
                 }
                 i = after;
             }
+            // After a decoded backslash, what the source escapes comes next.
+            ('\\', Some(next)) if decoded.escaping => {
+                match next {
+                    'a' => decoded.push('\x07'),
+                    'f' => decoded.push('\x0c'),
+                    'n' => decoded.push('\n'),
+                    'r' => decoded.push('\r'),
+                    't' => decoded.push('\t'),
+                    'v' => decoded.push('\x0b'),
+                    _ => {
+                        decoded.push('\\');
+                        decoded.push(next);
+                    }
+                }
+                i += 1;
+            }
+            (_, _) if decoded.escaping => decoded.push(c),
             // Any other escape is left alone, both characters of it. In a
             // bracket expression only `\\` is one.
             ('\\', Some(next)) if !in_bracket || (next == '\\' && !posix) => {
-                out.push(c);
-                out.push(next);
+                decoded.out.push(c);
+                decoded.out.push(next);
                 i += 1;
             }
             ('[', Some(kind @ (':' | '.' | '='))) if in_bracket => {
@@ -128,17 +174,17 @@ fn expand_char_escapes(pattern: &str, posix: bool) -> Result<String, String> {
                 let end = (i + 1..chars.len())
                     .find(|&j| chars[j] == kind && chars.get(j + 1) == Some(&']'))
                     .map_or(chars.len(), |j| j + 2);
-                out.push(c);
-                out.extend(&chars[i..end]);
+                decoded.out.push(c);
+                decoded.out.extend(&chars[i..end]);
                 i = end;
             }
             ('[', _) if !in_bracket => {
                 in_bracket = true;
-                out.push(c);
+                decoded.out.push(c);
                 // A `]` first in the list is a member.
                 for first in ['^', ']'] {
                     if chars.get(i) == Some(&first) {
-                        out.push(first);
+                        decoded.out.push(first);
                         i += 1;
                     }
                 }
@@ -147,11 +193,11 @@ fn expand_char_escapes(pattern: &str, posix: bool) -> Result<String, String> {
                 if c == ']' {
                     in_bracket = false;
                 }
-                out.push(c);
+                decoded.out.push(c);
             }
         }
     }
-    Ok(crate::raw::decode(&crate::raw::encode(&out)))
+    Ok(crate::raw::decode(&crate::raw::encode(&decoded.out)))
 }
 
 /// Push `c` as a literal, escaping it if the regex crate would read it as

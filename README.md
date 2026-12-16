@@ -133,6 +133,7 @@ The `s///` command supports the `g`, `p`, `i`/`I` (case-insensitive), `m`/`M` (m
 | `/regex/`, `\%regex%` | lines matching `regex`; append `I` to ignore case, `M` for multi-line mode (GNU) |
 | `first~step` | every `step`-th line starting at `first` (GNU extension) |
 | `addr1,addr2` | the inclusive range from `addr1` to `addr2` |
+| `0rFILE` | `r` only: insert FILE before the first line (GNU) |
 | `0,/regex/` | like `1,/regex/`, but `regex` may end the range on line 1 (GNU) |
 | `addr1,+N` | `addr1` and the `N` lines after it (GNU) |
 | `addr1,~N` | `addr1` up to the next line whose number is a multiple of `N` (GNU) |

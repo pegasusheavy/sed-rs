@@ -553,12 +553,18 @@ impl Parser {
                 negated: self.parse_negation()?,
             }
         } else {
+            let negated = self.parse_negation()?;
+            // `0rFILE` (GNU) puts the file before the first line. No other
+            // command takes a line 0.
             if matches!(addr1, Address::Line(0)) {
-                return err("invalid usage of line address 0");
+                self.skip_spaces();
+                if negated || self.peek() != Some('r') {
+                    return err("invalid usage of line address 0");
+                }
             }
             AddressRange::Single {
                 addr: addr1,
-                negated: self.parse_negation()?,
+                negated,
             }
         };
         Ok(range)
@@ -1556,6 +1562,11 @@ mod tests {
         assert!(parse_err("0p").contains("line address 0"));
         assert!(parse_err("0,5p").contains("line address 0"));
         assert!(parse_err("0~0p").contains("line address 0"));
+        assert!(parse("0rf").is_ok());
+        assert!(parse("0~0 r f").is_ok());
+        for script in ["0!rf", "0Rf", "0,1rf", "0{rf\n}"] {
+            assert!(parse_err(script).contains("line address 0"), "{script}");
+        }
         // GNU: a range may end at line 0 (it then covers only its start).
         assert!(parse("1,0p").is_ok());
         assert!(parse("0,/x/p").is_ok());
