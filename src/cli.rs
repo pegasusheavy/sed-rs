@@ -372,6 +372,12 @@ pub fn preprocess_args(
                 }
                 break;
             }
+            if c == '-' {
+                // `-n-i`: not an option, and `-` with the rest would read as
+                // a long one. No long option starts with a third `-`.
+                result.push(crate::raw::to_os_string(&format!("---{rest}")));
+                break;
+            }
             if !FLAGS.contains(c) {
                 // Not one of ours: hand clap the rest of the cluster as it
                 // is, so it reports (or handles, for -h/-V) the original.
@@ -391,6 +397,18 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn dash_in_a_cluster_is_not_an_option() {
+        for list in [
+            ["sed", "-E-i", "p"],
+            ["sed", "-n-", "p"],
+            ["sed", "-s-e", "p"],
+            ["sed", "-n--in-place", "p"],
+        ] {
+            assert!(parse_args(args(&list), false).is_err(), "{list:?}");
+        }
     }
 
     fn pre(list: &[&str]) -> Vec<String> {

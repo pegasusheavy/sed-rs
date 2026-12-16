@@ -12,10 +12,12 @@
 // regexes in Unicode mode, so `.` matches a whole UTF-8 character and
 // invalid bytes pass through untouched.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use regex::bytes::{Captures, Regex, RegexBuilder};
 
@@ -245,8 +247,11 @@ struct RunCtx {
     /// Which `wfiles` entries are `/dev/stdout`: written to the main output
     /// instead, so they interleave with it correctly.
     wfile_is_stdout: Vec<bool>,
-    /// Open readers for `R`, keyed by path. `None` means the file could not
-    /// be opened; the entry is cached so we don't retry every cycle.
+    /// Standard input, for the `-` operand and `R /dev/stdin`.
+    stdin: Stdin,
+    /// Readers for the other `R` files, keyed by path, opened before the
+    /// first line is read (as in GNU sed). `None` means the file could not
+    /// be opened.
     r_readers: HashMap<PathBuf, Option<io::BufReader<fs::File>>>,
     /// An input file could not be read (exit status 2).
     bad_input: bool,
@@ -428,10 +433,21 @@ impl Engine {
             wfiles.push(Output::new(writer, self.delimiter(), self.unbuffered));
             wfile_is_stdout.push(is_stdout);
         }
+        let mut r_readers = HashMap::new();
+        for cmd in &self.commands {
+            if let CompiledCommand::ReadLine(path) = &cmd.command {
+                if path.as_os_str() != DEV_STDIN {
+                    r_readers
+                        .entry(path.clone())
+                        .or_insert_with(|| fs::File::open(path).ok().map(io::BufReader::new));
+                }
+            }
+        }
         Ok(RunCtx {
+            stdin: Stdin::new(self.unbuffered),
             wfiles,
             wfile_is_stdout,
-            r_readers: HashMap::new(),
+            r_readers,
             bad_input: false,
         })
     }
@@ -475,8 +491,7 @@ impl Engine {
         let mut quit = None;
         if self.separate {
             for source in sources {
-                let mut input =
-                    Input::new(vec![source], self.delimiter()).unbuffered(self.unbuffered);
+                let mut input = Input::new(vec![source], self.delimiter(), ctx.stdin.clone());
                 let result = self.process_input(&mut input, &mut out, &mut ctx);
                 ctx.bad_input |= input.bad_input;
                 quit = result?;
@@ -485,7 +500,7 @@ impl Engine {
                 }
             }
         } else {
-            let mut input = Input::new(sources, self.delimiter()).unbuffered(self.unbuffered);
+            let mut input = Input::new(sources, self.delimiter(), ctx.stdin.clone());
             let result = self.process_input(&mut input, &mut out, &mut ctx);
             ctx.bad_input |= input.bad_input;
             quit = result?;
@@ -497,8 +512,8 @@ impl Engine {
     }
 
     /// Process files in-place, optionally creating backups. A `*` in the
-    /// suffix is replaced by the file's name, so `-i 'bak/*'` keeps the
-    /// backups in a `bak` directory beside the file. Returns the exit status
+    /// suffix is replaced by the file's path as given, so `-i 'bak/*'` keeps
+    /// the backups under a `bak` directory in the current one. Returns the exit status
     /// as [`run`](Self::run) does.
     pub fn run_in_place(
         &self,
@@ -547,6 +562,7 @@ impl Engine {
                     raw::path_bytes(path),
                 )],
                 self.delimiter(),
+                ctx.stdin.clone(),
             );
             {
                 let mut out = Output::new(
@@ -559,7 +575,7 @@ impl Engine {
             }
 
             if !backup_suffix.is_empty() {
-                let backup = dir.join(backup_name(path, backup_suffix));
+                let backup = backup_name(path, backup_suffix);
                 fs::rename(path, &backup).map_err(|e| {
                     Error::Fatal(format!(
                         "cannot rename {}: {}",
@@ -608,6 +624,7 @@ impl Engine {
                 filename.as_bytes().to_vec(),
             )],
             self.delimiter(),
+            ctx.stdin.clone(),
         );
         let mut out = Output::new(writer, self.delimiter(), self.unbuffered);
         self.process_input(&mut input, &mut out, &mut ctx)?;
@@ -635,7 +652,11 @@ impl Engine {
         }
         // `R` files start over with each separate input (GNU rewinds them
         // per file under -s/-i); in one continuous stream this runs once.
-        ctx.r_readers.clear();
+        // The files stay open: a pipe, which can't be rewound, goes on, and
+        // a file `-i` has replaced since keeps its old contents.
+        for reader in ctx.r_readers.values_mut().flatten() {
+            let _ = io::Seek::rewind(reader);
+        }
 
         while let Some(line) = input.read_line()? {
             state.line_number += 1;
@@ -950,26 +971,20 @@ impl Engine {
                 }
             }
             CompiledCommand::ReadLine(path) => {
-                // `R`: queue one line from the file per cycle. The reader
-                // is opened lazily and advanced on each invocation; when
-                // the file is exhausted the command does nothing.
-                let reader = ctx
-                    .r_readers
-                    .entry(path.clone())
-                    .or_insert_with(|| fs::File::open(path).ok().map(io::BufReader::new));
-                if let Some(reader) = reader {
+                // `R`: queue the file's next line; at its end, nothing.
+                let line = if path.as_os_str() == DEV_STDIN {
+                    input.read_stdin().map_err(|e| read_error(path, &e))?
+                } else if let Some(Some(reader)) = ctx.r_readers.get_mut(path) {
                     let mut line = Vec::new();
-                    let delimiter = self.delimiter();
-                    let read = reader
-                        .read_until(delimiter, &mut line)
+                    reader
+                        .read_until(self.delimiter(), &mut line)
                         .map_err(|e| read_error(path, &e))?;
-                    if read > 0 {
-                        let chomped = line.last() == Some(&delimiter);
-                        if chomped {
-                            line.pop();
-                        }
-                        state.append_queue.push(Appended::Line(line, chomped));
-                    }
+                    split_delimiter(line, self.delimiter())
+                } else {
+                    None
+                };
+                if let Some((line, chomped)) = line {
+                    state.append_queue.push(Appended::Line(line, chomped));
                 }
             }
             CompiledCommand::PrintFileName => {
@@ -1247,25 +1262,20 @@ fn run_shell(command: &[u8]) -> Result<Vec<u8>> {
         .stdout)
 }
 
-/// The backup name for `target`: `suffix` appended to its file name, or,
-/// if `suffix` contains `*`, `suffix` with each `*` replaced by the file
-/// name. Built from bytes, so names that aren't UTF-8 survive.
+/// The backup name for `target`: `suffix` with each `*` replaced by the
+/// path as it was given, or, without a `*`, the path followed by `suffix`.
+/// Built from bytes, so names that aren't UTF-8 survive.
 fn backup_name(target: &Path, suffix: &std::ffi::OsStr) -> PathBuf {
-    let base = raw::path_bytes(Path::new(target.file_name().unwrap_or_default()));
+    let target = raw::path_bytes(target);
     let suffix = raw::path_bytes(Path::new(suffix));
-    let mut name = Vec::new();
-    if suffix.contains(&b'*') {
-        for &b in &suffix {
-            if b == b'*' {
-                name.extend_from_slice(&base);
-            } else {
-                name.push(b);
-            }
-        }
+    let name = if suffix.contains(&b'*') {
+        suffix
+            .split(|&b| b == b'*')
+            .collect::<Vec<_>>()
+            .join(&target[..])
     } else {
-        name.extend_from_slice(&base);
-        name.extend_from_slice(&suffix);
-    }
+        [target, suffix].concat()
+    };
     raw::path_from_bytes(name)
 }
 
@@ -1370,6 +1380,9 @@ fn follow_symlink(path: &Path) -> Result<PathBuf> {
 // Input: one continuous stream over several files
 // ---------------------------------------------------------------------------
 
+/// The `R` file that means sed's own standard input.
+const DEV_STDIN: &str = "/dev/stdin";
+
 enum Source<'r> {
     Stdin,
     /// A file, and whether to follow a symbolic link by name
@@ -1394,41 +1407,120 @@ type RawLine = (Vec<u8>, bool, Vec<u8>);
 /// bytes for `F`.
 type OpenInput<'r> = (Reader<'r>, String, Vec<u8>);
 
-/// The reader of an open input. Standard input keeps its concrete type, so
-/// what sed has buffered but not used can be given back when it stops
-/// early (see `Input`'s `Drop`).
+/// The reader of an open input.
 enum Reader<'r> {
     Boxed(Box<dyn BufRead + 'r>),
-    #[cfg(unix)]
-    Stdin(io::BufReader<fs::File>),
+    Stdin(Stdin),
 }
 
 impl Reader<'_> {
     fn read_until(&mut self, delimiter: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
         match self {
             Reader::Boxed(r) => r.read_until(delimiter, buf),
-            #[cfg(unix)]
             Reader::Stdin(r) => r.read_until(delimiter, buf),
+        }
+    }
+
+    /// Whether there is more to read, found without using any of it. An
+    /// error counts as no: reading on meets it again.
+    fn has_more(&mut self) -> bool {
+        match self {
+            Reader::Boxed(r) => r.fill_buf().is_ok_and(|b| !b.is_empty()),
+            Reader::Stdin(r) => r.has_more(),
         }
     }
 }
 
-/// Open standard input. On Unix it is read through a duplicate of fd 0,
-/// which shares its file offset, so sed can put a seekable stdin back after
-/// the last line it used, as GNU sed does (`(sed 1q; cat) < file`). With
-/// `-u` it is read a byte at a time, so even a pipe isn't read past the
-/// lines used (`printf 'a\nb\n' | (sed -u 1q; cat)`).
-fn open_stdin<'r>(unbuffered: bool) -> Reader<'r> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd;
-        if let Ok(fd) = io::stdin().as_fd().try_clone_to_owned() {
-            let capacity = if unbuffered { 1 } else { 64 * 1024 };
-            return Reader::Stdin(io::BufReader::with_capacity(capacity, fs::File::from(fd)));
+/// Standard input, shared by the `-` operand and `R /dev/stdin`, so that
+/// each line goes to only one of them, as in GNU sed. Opened when first
+/// read.
+#[derive(Clone)]
+struct Stdin(Rc<RefCell<StdinState>>);
+
+struct StdinState {
+    reader: Option<io::BufReader<StdinFile>>,
+    /// `-u`: read a byte at a time.
+    unbuffered: bool,
+    /// Bytes taken from the reader but not used in the end.
+    unused: usize,
+}
+
+/// On Unix stdin is read through a duplicate of fd 0, which shares its file
+/// offset, so sed can put a seekable stdin back after the last line it used,
+/// as GNU sed does (`(sed 1q; cat) < file`). With `-u` it is read a byte at
+/// a time, so even a pipe isn't read past the lines used
+/// (`printf 'a\nb\n' | (sed -u 1q; cat)`).
+#[cfg(unix)]
+type StdinFile = fs::File;
+#[cfg(not(unix))]
+type StdinFile = io::Stdin;
+
+#[cfg(unix)]
+fn open_stdin() -> io::Result<StdinFile> {
+    use std::os::fd::AsFd;
+    Ok(io::stdin().as_fd().try_clone_to_owned()?.into())
+}
+
+#[cfg(not(unix))]
+fn open_stdin() -> io::Result<StdinFile> {
+    Ok(io::stdin())
+}
+
+impl Stdin {
+    fn new(unbuffered: bool) -> Self {
+        Self(Rc::new(RefCell::new(StdinState {
+            reader: None,
+            unbuffered,
+            unused: 0,
+        })))
+    }
+
+    fn read_until(&self, delimiter: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
+        self.0.borrow_mut().open()?.read_until(delimiter, buf)
+    }
+
+    fn has_more(&self) -> bool {
+        self.0
+            .borrow_mut()
+            .open()
+            .is_ok_and(|r| r.fill_buf().is_ok_and(|b| !b.is_empty()))
+    }
+}
+
+impl StdinState {
+    fn open(&mut self) -> io::Result<&mut io::BufReader<StdinFile>> {
+        let capacity = if self.unbuffered { 1 } else { 64 * 1024 };
+        Ok(match &mut self.reader {
+            Some(reader) => reader,
+            none => none.insert(io::BufReader::with_capacity(capacity, open_stdin()?)),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdinState {
+    /// Give back the part of standard input that was read but not used. This
+    /// only works when stdin is seekable; on a pipe the seek fails and
+    /// nothing happens.
+    fn drop(&mut self) {
+        if let Some(reader) = &mut self.reader {
+            let unused = self.unused + reader.buffer().len();
+            if unused > 0 {
+                let back = i64::try_from(unused).unwrap_or(i64::MAX);
+                let _ = io::Seek::seek(reader.get_mut(), io::SeekFrom::Current(-back));
+            }
         }
     }
-    let _ = unbuffered;
-    Reader::Boxed(Box::new(io::BufReader::new(io::stdin())))
+}
+
+/// A line as read: its data without the delimiter, and whether it had one.
+/// `None` at the end of the input, where nothing was read.
+fn split_delimiter(mut line: Vec<u8>, delimiter: u8) -> Option<(Vec<u8>, bool)> {
+    let chomped = line.last()? == &delimiter;
+    if chomped {
+        line.pop();
+    }
+    Some((line, chomped))
 }
 
 /// Reads lines from a list of sources as one stream, one line ahead, so
@@ -1440,50 +1532,46 @@ struct Input<'r> {
     /// A line read ahead by `is_last`.
     lookahead: Option<RawLine>,
     delimiter: u8,
-    /// `-u`: read standard input a byte at a time.
-    unbuffered: bool,
+    stdin: Stdin,
     /// An input file could not be opened (exit status 2).
     bad_input: bool,
 }
 
-#[cfg(unix)]
 impl Drop for Input<'_> {
-    /// Give back the part of standard input that was read but not used:
-    /// the reader's buffer and a line read ahead from it. This only works
-    /// when stdin is seekable; on a pipe the seek fails and nothing happens.
+    /// A line read ahead from standard input wasn't used. It comes from the
+    /// open input: the reader moves on only at the end of this one.
     fn drop(&mut self) {
-        use std::io::Seek;
-        if let Some((Reader::Stdin(reader), _, _)) = &mut self.current {
-            let mut unused = reader.buffer().len();
-            // A look-ahead line comes from the open input (the reader moves
-            // on to the next source only at the end of this one).
-            if let Some((data, chomped, _)) = &self.lookahead {
-                unused += data.len() + usize::from(*chomped);
-            }
-            if unused > 0 {
-                let back = i64::try_from(unused).unwrap_or(i64::MAX);
-                let _ = reader.get_mut().seek(io::SeekFrom::Current(-back));
-            }
+        if let (Some((Reader::Stdin(stdin), _, _)), Some((data, chomped, _))) =
+            (&self.current, &self.lookahead)
+        {
+            stdin.0.borrow_mut().unused += data.len() + usize::from(*chomped);
         }
     }
 }
 
 impl<'r> Input<'r> {
-    fn new(sources: Vec<Source<'r>>, delimiter: u8) -> Self {
+    fn new(sources: Vec<Source<'r>>, delimiter: u8, stdin: Stdin) -> Self {
         Self {
             sources: sources.into(),
             current: None,
             lookahead: None,
             delimiter,
-            unbuffered: false,
+            stdin,
             bad_input: false,
         }
     }
 
-    /// Read standard input a byte at a time (`-u`).
-    fn unbuffered(mut self, yes: bool) -> Self {
-        self.unbuffered = yes;
-        self
+    /// The next line of standard input for `R /dev/stdin`, with whether it
+    /// had the delimiter.
+    fn read_stdin(&mut self) -> io::Result<Option<(Vec<u8>, bool)>> {
+        if let Some((Reader::Stdin(_), _, _)) = self.current {
+            if let Some((data, chomped, _)) = self.lookahead.take() {
+                return Ok(Some((data, chomped)));
+            }
+        }
+        let mut line = Vec::new();
+        self.stdin.read_until(self.delimiter, &mut line)?;
+        Ok(split_delimiter(line, self.delimiter))
     }
 
     /// The next raw line from whichever source still has one.
@@ -1505,19 +1593,18 @@ impl<'r> Input<'r> {
                         )));
                     }
                 };
-                if n > 0 {
-                    let chomped = buf.last() == Some(&self.delimiter);
-                    if chomped {
-                        buf.pop();
-                    }
-                    return Ok(Some((buf, chomped, name_bytes.clone())));
+                // After an error there may be part of a line.
+                buf.truncate(n);
+                if let Some((data, chomped)) = split_delimiter(buf, self.delimiter) {
+                    return Ok(Some((data, chomped, name_bytes.clone())));
                 }
                 self.current = None;
             }
             match self.sources.pop_front() {
                 None => return Ok(None),
                 Some(Source::Stdin) => {
-                    self.current = Some((open_stdin(self.unbuffered), "-".into(), b"-".to_vec()));
+                    self.current =
+                        Some((Reader::Stdin(self.stdin.clone()), "-".into(), b"-".to_vec()));
                 }
                 Some(Source::Reader(reader, name, bytes)) => {
                     self.current = Some((Reader::Boxed(reader), name, bytes));
@@ -1560,6 +1647,12 @@ impl<'r> Input<'r> {
     /// when the script needs to know, as in GNU sed.
     fn is_last(&mut self) -> Result<bool> {
         if self.lookahead.is_none() {
+            // Only the next byte is needed while this file goes on: with
+            // `-u` no more than that is taken from a pipe.
+            let current = self.current.as_mut();
+            if current.is_some_and(|(reader, _, _)| reader.has_more()) {
+                return Ok(false);
+            }
             self.lookahead = self.fetch(true)?;
         }
         Ok(self.lookahead.is_none())
@@ -1835,7 +1928,11 @@ impl CaseState {
                     _ => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
                 }
             }
-            out.extend_from_slice(chunk.invalid());
+            if !chunk.invalid().is_empty() {
+                // Such a byte has no case, but counts as the next character.
+                self.once = None;
+                out.extend_from_slice(chunk.invalid());
+            }
         }
     }
 }
@@ -3854,6 +3951,57 @@ mod tests {
         assert_eq!(run_sed("1e echo a }", "x\n"), "a }\nx\n");
     }
 
+    #[test]
+    fn backup_names() {
+        // GNU sed 4.9: a `*` is the whole path as given.
+        for (path, suffix, expected) in [
+            ("d/f", ".b", "d/f.b"),
+            ("d/f", "bak/*", "bak/d/f"),
+            ("d/f", "*.o", "d/f.o"),
+            ("f", "bak/*_*", "bak/f_f"),
+        ] {
+            assert_eq!(
+                backup_name(Path::new(path), suffix.as_ref()),
+                Path::new(expected),
+                "{path} {suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_line_files_are_rewound_not_reopened() {
+        // GNU sed 4.9: the second file gets the original lines of the first.
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_file(dir.path(), "a", "a1\na2\n");
+        let c = temp_file(dir.path(), "c", "c1\nc2\n");
+        let engine = engine_with(&format!("R {}", a.display()), Options::default()).unwrap();
+        engine.run_in_place(&[a.clone(), c.clone()], "").unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a1\na1\na2\na2\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "c1\na1\nc2\na2\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_line_files_are_opened_before_the_first_line() {
+        // GNU sed 4.9: one that appears later is not seen.
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let script = format!("1e echo x > '{0}'\n2R {0}", late.display());
+        assert_eq!(run_sed(&script, "a\nb\n"), "a\nb\n");
+        assert!(late.exists());
+    }
+
+    #[test]
+    fn invalid_byte_uses_up_a_one_character_conversion() {
+        let mut out = Vec::new();
+        let mut case = CaseState {
+            mode: Some(CaseOp::Upper),
+            once: Some(CaseOp::LowerNext),
+        };
+        case.push(&mut out, b"\xffab");
+        assert_eq!(out, b"\xffAB");
+    }
+
     #[cfg(unix)]
     #[test]
     fn follow_symlinks_names_the_target() {
@@ -4316,13 +4464,12 @@ mod tests {
             "z\n"
         );
 
-        std::fs::create_dir(dir.path().join("bak")).unwrap();
         let engine = engine_with("s/Z/W/", Options::default()).unwrap();
         engine
-            .run_in_place(std::slice::from_ref(&f), "bak/*.old")
+            .run_in_place(std::slice::from_ref(&f), "*.old")
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("bak/f.old")).unwrap(),
+            std::fs::read_to_string(dir.path().join("f.old")).unwrap(),
             "Z\n"
         );
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "W\n");

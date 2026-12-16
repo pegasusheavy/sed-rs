@@ -87,7 +87,7 @@ find . -name '*.txt' -print0 | sed -z 's/\n/ /g'
 
 Options work the way GNU `getopt` handles them: short flags cluster (`-ne p`, `-ni`), long options may be abbreviated (`--exp=p`), options may follow the script and file names, and `--` ends them. Scripts from `-e` and `-f` run in command-line order. A file named `-` is standard input.
 
-> **`-i` syntax:** like GNU `sed`, the optional backup suffix attaches directly to the flag — `-i.bak` or `--in-place=.bak`. A bare `-i` edits with no backup. A `*` in the suffix stands for the file name, so `-i 'bak/*.orig'` writes the backup of `f` to `bak/f.orig` (next to `f`). `-i` implies `-s`.
+> **`-i` syntax:** like GNU `sed`, the optional backup suffix attaches directly to the flag — `-i.bak` or `--in-place=.bak`. A bare `-i` edits with no backup. A `*` in the suffix stands for the file's path as given, so `-i'bak/*.orig'` writes the backup of `f` to `bak/f.orig` and that of `d/f` to `bak/d/f.orig`; the directory must exist. `-i` implies `-s`.
 
 ### Input, output and exit status
 
@@ -194,6 +194,7 @@ Patterns are translated to Rust [`regex`](https://docs.rs/regex) syntax and matc
 - **Very large intervals can be refused.** One compiled regex may take up to 256 MiB, so a Unicode class repeated thousands of times (`\w\{1,10000\}`) is an error here, while GNU `sed` allows up to 32767.
 - **`\dNNN` needs digits.** A bare `\d` (no digits following) keeps the Rust regex meaning of "any digit"; GNU `sed` matches a `d`.
 - **No locales.** Text is always treated as UTF-8 (bytes that aren't UTF-8 pass through untouched), and `\w`, `[[:alpha:]]` and the other classes cover Unicode, as in GNU `sed` in a UTF-8 locale. `l` shows printable ASCII as it is and every other byte, UTF-8 included, as `\ooo`, as GNU `sed` does. Bytes that aren't UTF-8 are matched only by naming them outside a bracket expression (`\xff`), never by `.` or a bracket expression, as in GNU `sed` in a UTF-8 locale: in a bracket, escaped bytes that form a UTF-8 character stand for it (`[\xc3\xa9]` is `[é]`), a byte that doesn't matches nothing, and such a byte as a range endpoint (`[\x80-\xff]`) is an "Invalid collation character" error.
+- **Bytes that aren't UTF-8 are never part of a word.** `\b`, `\B`, `\<` and `\>` see a word boundary between a letter and such a byte. GNU `sed` reads the byte as the Latin-1 character for this purpose, so `s/\bcaf\b/X/` leaves a Latin-1 `café` alone there.
 - **`--posix` only changes conflicting behaviour.** GNU extensions (`0~2` addresses, the `I` and `M` flags, `\w`, `\+`, `\U`, `T`, `F`, `z`, ...) still work with it; GNU `sed` rejects most of them or reads them differently.
 - **`^` and `$` match only at the ends of the pattern space** unless `M` is given, as POSIX says. After `N`, GNU `sed` also lets some patterns match them at an embedded newline (`s/a$\nb/X/` with `-E`, but not `s/(a$)\nb/X/`).
 - **Case conversion goes past a NUL byte.** GNU's `\U`, `\L`, `\u` and `\l` stop converting at a NUL in the text.
