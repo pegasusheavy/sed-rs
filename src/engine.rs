@@ -154,6 +154,8 @@ struct SedRegex {
     /// An empty match can't fall inside a UTF-8 character (GNU, for some
     /// patterns): see `bre::Translated::char_steps`.
     char_steps: bool,
+    /// How many groups the sed pattern has.
+    groups: usize,
     /// It belongs to an address, not to an `s`.
     from_address: bool,
 }
@@ -347,11 +349,11 @@ fn strerror(e: &io::Error) -> String {
     }
 }
 
-/// Check that every `\N` of a replacement is a group of `re`.
-fn check_references(replacement: &[ReplacePart], re: &Regex) -> Result<()> {
+/// Check that every `\N` of a replacement is a group of `regex`.
+fn check_references(replacement: &[ReplacePart], regex: &SedRegex) -> Result<()> {
     for part in replacement {
         if let ReplacePart::Group(n) = part {
-            if *n >= re.captures_len() {
+            if *n > regex.groups {
                 return Err(Error::Parse(format!(
                     "invalid reference \\{n} on `s' command's RHS"
                 )));
@@ -776,7 +778,7 @@ impl Engine {
                 // is empty.
                 if let (None, Some(index)) = (sub.pattern, state.last_regex) {
                     if regex.from_address && state.reused.insert(index) {
-                        check_references(&sub.replacement, &regex.re)?;
+                        check_references(&sub.replacement, regex)?;
                     }
                 }
                 if let Some(result) = apply_substitution(
@@ -1960,6 +1962,7 @@ impl Compiler {
         self.regexes.push(SedRegex {
             re,
             char_steps: translated.char_steps || case_insensitive,
+            groups: translated.groups,
             from_address: false,
         });
         Ok(Some(self.regexes.len() - 1))
@@ -2038,7 +2041,7 @@ impl Compiler {
                     self.compile_regex(&sub.pattern, sub.case_insensitive, sub.multiline)?;
                 let replacement = compile_replacement(&sub.replacement)?;
                 if let Some(index) = pattern {
-                    check_references(&replacement, &self.regexes[index].re)?;
+                    check_references(&replacement, &self.regexes[index])?;
                 }
                 let write_file = sub.write_file.map(|w| self.wfile(w)).transpose()?;
                 CompiledCommand::Substitute(CompiledSubstitute {
@@ -3728,6 +3731,15 @@ mod tests {
         assert_eq!(run_sed(r"y/\xc3\xa9/e/", "é\n"), "e\n");
         script_err(r"y/\xc3\xa9/ex/");
         script_err(r"y/ab/\xc3\xa9/");
+    }
+
+    #[test]
+    fn groups_repeated_zero_times_still_count() {
+        // GNU sed 4.9; the regex crate drops such groups from its count.
+        assert_eq!(run_sed(r"s/\(a\)\{0\}b/[\1]/", "b\n"), "[]\n");
+        assert_eq!(run_sed(r"s/\(a\)\{0\}\(b\)/[\1|\2]/", "b\n"), "[|b]\n");
+        assert_eq!(run_sed(r"/\(a\)\{0\}b/s//[\1]/", "b\n"), "[]\n");
+        script_err(r"s/\(a\)\{0\}b/[\2]/");
     }
 
     #[test]

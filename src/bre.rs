@@ -306,6 +306,9 @@ pub(crate) struct Translated {
     /// character steps, unless repeated `{0}` (glibc drops those). `I`
     /// forces them too; the caller adds that.
     pub char_steps: bool,
+    /// How many groups the pattern has. The regex crate's own count leaves
+    /// out those repeated `{0}` times.
+    pub groups: usize,
 }
 
 /// [`translate_pattern_mode`], also reporting [`Translated::char_steps`].
@@ -328,6 +331,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
     let mut atom_start = 0;
     // Where in `out` each open group starts, and `char_steps` before it.
     let mut groups: Vec<(usize, bool)> = Vec::new();
+    let mut group_count = 0;
     // See Translated::char_steps; and its value before the last atom, to
     // undo it when that atom is repeated zero times.
     let mut char_steps = false;
@@ -352,6 +356,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                     '(' if !extended => {
                         out.push('(');
                         groups.push((item_start, char_steps));
+                        group_count += 1;
                         at_subexpr_start = true;
                         piece = Piece::None;
                         continue;
@@ -499,6 +504,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                 out.push('(');
                 i += 1;
                 groups.push((item_start, char_steps));
+                group_count += 1;
                 at_subexpr_start = true;
                 piece = Piece::None;
                 continue;
@@ -578,6 +584,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
     Ok(Translated {
         regex: out,
         char_steps,
+        groups: group_count,
     })
 }
 
