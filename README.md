@@ -198,6 +198,8 @@ Patterns are translated to Rust [`regex`](https://docs.rs/regex) syntax and matc
 - **`--posix` only changes conflicting behaviour.** GNU extensions (`0~2` addresses, the `I` and `M` flags, `\w`, `\+`, `\U`, `T`, `F`, `z`, ...) still work with it; GNU `sed` rejects most of them or reads them differently.
 - **`^` and `$` match only at the ends of the pattern space** unless `M` is given, as POSIX says. After `N`, GNU `sed` also lets some patterns match them at an embedded newline (`s/a$\nb/X/` with `-E`, but not `s/(a$)\nb/X/`).
 - **Case conversion goes past a NUL byte.** GNU's `\U`, `\L`, `\u` and `\l` stop converting at a NUL in the text.
+- **`F` always names the file the line came from.** When a `$` address has been checked on a file's last line, GNU `sed` prints the name of the next file instead.
+- **A missing final newline stays with its file.** Under `-s` and `-i` each file starts with an empty hold space. If an unterminated last line went into it with `x`, GNU `sed` empties it but still drops the newline from the hold space's first use in the next file.
 - **Blocks nest at most 200 deep.** Deeper `{` nesting is an error.
 - **No `--debug`.** GNU's `--debug` option is not implemented.
 - **Error messages** say what is wrong but not where (GNU adds `-e expression #1, char N:`).

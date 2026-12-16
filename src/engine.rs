@@ -194,7 +194,15 @@ struct State {
     range: Vec<RangeState>,
     /// Name of the current input file (for the `F` command); "-" for stdin.
     filename: Vec<u8>,
-    last_regex: Option<usize>,
+    regexes: RegexHistory,
+}
+
+/// What an empty regex depends on. Unlike the rest of the state this carries
+/// over from file to file under `-s` and `-i`, as in GNU sed.
+#[derive(Default)]
+struct RegexHistory {
+    /// The last regex used.
+    last: Option<usize>,
     /// Address regexes that an `s` with an empty regex has used.
     reused: HashSet<usize>,
 }
@@ -235,8 +243,7 @@ impl State {
             last_sub_success: false,
             range: vec![RangeState::Inactive; num_commands],
             filename: b"-".to_vec(),
-            last_regex: None,
-            reused: HashSet::new(),
+            regexes: RegexHistory::default(),
         }
     }
 }
@@ -253,6 +260,8 @@ struct RunCtx {
     /// first line is read (as in GNU sed). `None` means the file could not
     /// be opened.
     r_readers: HashMap<PathBuf, Option<io::BufReader<fs::File>>>,
+    /// The regexes used so far, between one input and the next.
+    regexes: RegexHistory,
     /// An input file could not be read (exit status 2).
     bad_input: bool,
 }
@@ -448,6 +457,7 @@ impl Engine {
             wfiles,
             wfile_is_stdout,
             r_readers,
+            regexes: RegexHistory::default(),
             bad_input: false,
         })
     }
@@ -573,6 +583,9 @@ impl Engine {
                 quit = self.process_input(&mut input, &mut out, &mut ctx)?;
                 out.flush()?;
             }
+            // After a `q` the original is still open, and Windows doesn't
+            // replace an open file.
+            drop(input);
 
             if !backup_suffix.is_empty() {
                 let backup = backup_name(path, backup_suffix);
@@ -642,6 +655,19 @@ impl Engine {
         ctx: &mut RunCtx,
     ) -> Result<Option<i32>> {
         let mut state = State::new(self.commands.len());
+        state.regexes = std::mem::take(&mut ctx.regexes);
+        let result = self.process_lines(&mut state, input, out, ctx);
+        ctx.regexes = state.regexes;
+        result
+    }
+
+    fn process_lines<W: Write>(
+        &self,
+        state: &mut State,
+        input: &mut Input<'_>,
+        out: &mut Output<W>,
+        ctx: &mut RunCtx,
+    ) -> Result<Option<i32>> {
         // A `0,/re/` range is open before the first line, so its regex can
         // end it on line 1, and it doesn't depend on the command running
         // on line 1 (it may be in a block, or the line taken by `N`).
@@ -670,9 +696,9 @@ impl Engine {
             // Inner loop: allows `D` to re-run the script on the
             // remaining pattern space without reading a new input line.
             loop {
-                match self.execute_all(&mut state, input, out, ctx)? {
+                match self.execute_all(state, input, out, ctx)? {
                     Flow::Delete => {
-                        self.flush_appends(&mut state, out)?;
+                        self.flush_appends(state, out)?;
                         break;
                     }
                     Flow::RestartScript => {
@@ -685,7 +711,7 @@ impl Engine {
                             if !self.quiet {
                                 out.pattern(&state.pattern_space, state.chomped)?;
                             }
-                            self.flush_appends(&mut state, out)?;
+                            self.flush_appends(state, out)?;
                             // GNU's `q` ends the output with a delimiter even
                             // when the last input line had none (`Q` doesn't).
                             out.terminate()?;
@@ -696,7 +722,7 @@ impl Engine {
                         if !self.quiet {
                             out.pattern(&state.pattern_space, state.chomped)?;
                         }
-                        self.flush_appends(&mut state, out)?;
+                        self.flush_appends(state, out)?;
                         break;
                     }
                 }
@@ -774,10 +800,11 @@ impl Engine {
         let index = match r {
             Some(i) => i,
             None => state
-                .last_regex
+                .regexes
+                .last
                 .ok_or_else(|| Error::Parse("no previous regular expression".into()))?,
         };
-        state.last_regex = Some(index);
+        state.regexes.last = Some(index);
         Ok(&self.regexes[index])
     }
 
@@ -797,8 +824,8 @@ impl Engine {
                 // references when an `s` first reuses a regex of an address
                 // (it recompiles it then); in any other case a missing group
                 // is empty.
-                if let (None, Some(index)) = (sub.pattern, state.last_regex) {
-                    if regex.from_address && state.reused.insert(index) {
+                if let (None, Some(index)) = (sub.pattern, state.regexes.last) {
+                    if regex.from_address && state.regexes.reused.insert(index) {
                         check_references(&sub.replacement, regex)?;
                     }
                 }
@@ -3989,6 +4016,18 @@ mod tests {
         let script = format!("1e echo x > '{0}'\n2R {0}", late.display());
         assert_eq!(run_sed(&script, "a\nb\n"), "a\nb\n");
         assert!(late.exists());
+    }
+
+    #[test]
+    fn last_regex_carries_over_between_files() {
+        // GNU sed 4.9: `//` in the second file is the first file's /a/.
+        let dir = tempfile::tempdir().unwrap();
+        let f = temp_file(dir.path(), "f", "a\nb\n");
+        let g = temp_file(dir.path(), "g", "a\n");
+        let engine = engine_with("$!{/a/p};//p", Options::default()).unwrap();
+        engine.run_in_place(&[f.clone(), g.clone()], "").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a\na\na\nb\n");
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "a\na\n");
     }
 
     #[test]
