@@ -253,6 +253,11 @@ fn characters(text: &str) -> Vec<Vec<u8>> {
 /// recursively, and a stack overflow would kill the process.
 const MAX_DEPTH: usize = 200;
 
+/// C `isspace` in any locale: what may come before a command.
+fn is_c_space(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r')
+}
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,
@@ -313,7 +318,7 @@ impl Parser {
     fn skip_blanks(&mut self) {
         loop {
             match self.peek() {
-                Some(' ' | '\t' | '\n' | '\r' | ';') => {
+                Some(c) if c == ';' || is_c_space(c) => {
                     self.advance();
                 }
                 Some('#') => self.skip_line(),
@@ -336,7 +341,7 @@ impl Parser {
     fn expect_command_end(&mut self) -> Result<()> {
         self.skip_spaces();
         match self.peek() {
-            None | Some('\n' | '\r' | ';' | '}' | '#') => Ok(()),
+            None | Some('\n' | ';' | '}' | '#') => Ok(()),
             Some(_) => err("extra characters after command"),
         }
     }
@@ -374,7 +379,7 @@ impl Parser {
             address,
             AddressRange::Single { negated: true, .. } | AddressRange::Range { negated: true, .. }
         );
-        if negated && matches!(self.peek(), None | Some('\n' | '\r' | ';' | '}')) {
+        if negated && matches!(self.peek(), None | Some('\n' | ';' | '}')) {
             return err("missing command");
         }
         let is_range = matches!(address, AddressRange::Range { .. });
@@ -427,8 +432,19 @@ impl Parser {
             'W' => Command::WriteFirstLine(self.parse_filename_arg()?),
             'R' => Command::ReadLine(self.parse_filename_arg()?),
             'e' => {
-                let arg = self.parse_rest_of_line();
-                Command::Execute(if arg.is_empty() { None } else { Some(arg) })
+                self.skip_spaces();
+                Command::Execute(match self.peek() {
+                    None | Some('\n') => None,
+                    // Read like the text of `a`: `\n` is a newline, and a
+                    // backslash continues the command on the next line.
+                    Some(_) => {
+                        let mut text = self.parse_text_arg()?;
+                        if text.ends_with('\n') {
+                            text.pop();
+                        }
+                        Some(text)
+                    }
+                })
             }
             // Labels end at blanks, `;` or `}`, and what follows them is the
             // next command (GNU: `:a p` defines `a`, then prints).
@@ -459,7 +475,7 @@ impl Parser {
                 reject_address("missing command")?;
                 return self.parse_one_command();
             }
-            c if c.is_whitespace() => {
+            c if is_c_space(c) => {
                 reject_address("missing command")?;
                 return self.parse_one_command();
             }
@@ -936,7 +952,7 @@ impl Parser {
                 // GNU allows blanks between flags (`s/a/b/g p`).
                 Some(' ' | '\t') => {}
                 _ => {
-                    if !matches!(self.peek(), None | Some('\n' | '\r' | ';' | '}' | '#')) {
+                    if !matches!(self.peek(), None | Some('\n' | ';' | '}' | '#')) {
                         return err("unknown option to `s'");
                     }
                     break;
@@ -978,7 +994,7 @@ impl Parser {
         Ok(Command::Transliterate { from, to })
     }
 
-    /// Parse the text argument of `a`, `i` and `c`.
+    /// Parse the text argument of `a`, `i` and `c`, or the command of `e`.
     ///
     /// Two forms, as in GNU sed:
     ///
@@ -996,6 +1012,7 @@ impl Parser {
     /// the end of a script), it is returned with a trailing newline.
     fn parse_text_arg(&mut self) -> Result<String> {
         self.skip_spaces();
+        let mut starts_inline = false;
         match self.peek() {
             None => return err("expected \\ after `a', `c' or `i'"),
             Some('\n') if self.chunk_ends.contains(&self.pos) => {
@@ -1011,19 +1028,41 @@ impl Parser {
                 self.advance();
                 if self.peek() == Some('\n') {
                     self.advance();
+                } else {
+                    starts_inline = true;
                 }
             }
             Some(_) => {}
         }
 
+        // GNU sed first finds where the text ends (at a newline without a
+        // backslash before it) and decodes the escapes after that. The first
+        // character of `a\text` is taken as it is, so in `a\\` + newline the
+        // newline ends the text, and is then escaped by the backslash.
+        let mut end = self.pos + usize::from(starts_inline);
+        while let Some(&c) = self.chars.get(end) {
+            match c {
+                '\n' => break,
+                '\\' => end += 2,
+                _ => end += 1,
+            }
+        }
+        let end = end.min(self.chars.len());
+
         let mut text = String::new();
         loop {
+            if self.pos > end {
+                // An escape took the newline that ended the text.
+                return Ok(text);
+            }
+            if self.pos == end {
+                if self.advance().is_some() {
+                    text.push('\n');
+                }
+                break;
+            }
             match self.advance() {
                 None => break,
-                Some('\n') => {
-                    text.push('\n');
-                    break;
-                }
                 Some('\\') => match self.advance() {
                     None => break,
                     Some('\n') => text.push('\n'),
@@ -1053,14 +1092,14 @@ impl Parser {
     }
 
     /// Parse a label (of `:`, `b`, `t`, `T`, or the version of `v`): it ends
-    /// at blanks, a newline, `;` or `}`. For a branch, no label means "branch
+    /// at a space, tab, newline, `;`, `}` or `#`. For a branch, no label means "branch
     /// to the end of the script".
     fn parse_label(&mut self) -> Option<String> {
         self.skip_spaces();
         let mut label = String::new();
         while let Some(c) = self.peek() {
             // A `#` starts a comment, as in GNU (`bx#c`, `:x#c`).
-            if c.is_whitespace() || matches!(c, ';' | '}' | '#') {
+            if matches!(c, ' ' | '\t' | '\n' | ';' | '}' | '#') {
                 break;
             }
             label.push(c);
@@ -1085,21 +1124,6 @@ impl Parser {
             return err("missing filename in r/R/w/W commands");
         }
         Ok(filename)
-    }
-
-    /// Parse the rest of the line as a single argument (for `e`). `;` is
-    /// not a terminator: the argument runs to the end of the line.
-    fn parse_rest_of_line(&mut self) -> String {
-        self.skip_spaces();
-        let mut s = String::new();
-        while let Some(c) = self.peek() {
-            if c == '\n' {
-                break;
-            }
-            s.push(c);
-            self.advance();
-        }
-        s.trim_end().to_string()
     }
 
     /// Parse a { ... } block of commands.
@@ -1711,6 +1735,32 @@ mod tests {
         assert!(parse_err(&nested(100_000)).contains("nested"));
         // Depth, not the number of blocks.
         assert!(parse(&"{p}\n".repeat(MAX_DEPTH * 2)).is_ok());
+    }
+
+    #[test]
+    fn only_c_blanks_count_as_blanks() {
+        // GNU sed 4.9: no Unicode blanks, and a carriage return is one only
+        // before a command.
+        for script in [
+            "\u{a0}p",
+            "p;\u{a0}p",
+            "p\r",
+            "p\r\np",
+            "{p}\r",
+            "s/a/b/\r",
+            "q5\r",
+        ] {
+            assert!(parse(script).is_err(), "{script:?}");
+        }
+        for script in [
+            "\rp",
+            "p;\x0bp",
+            "{\x0cp}",
+            "b x\u{a0}y;:x\u{a0}y",
+            "b x\ry;:x\ry",
+        ] {
+            assert!(parse(script).is_ok(), "{script:?}");
+        }
     }
 
     #[test]

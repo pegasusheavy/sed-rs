@@ -9,7 +9,8 @@ use sed_rs::{Error, Result};
 const BROKEN_PIPE_STATUS: i32 = 141;
 
 fn main() {
-    let options = match cli::parse_args(std::env::args_os()) {
+    let posixly_correct = std::env::var_os("POSIXLY_CORRECT").is_some();
+    let options = match cli::parse_args(std::env::args_os(), posixly_correct) {
         Ok(options) => options,
         Err(e) => {
             // `--help` and `--version` print to stdout and succeed; any
@@ -44,7 +45,6 @@ fn run(options: &cli::Options) -> Result<i32> {
 
     let mut options = options.clone();
     options.quiet |= script.requests_quiet();
-    options.posix |= std::env::var_os("POSIXLY_CORRECT").is_some();
 
     let commands = script.parse()?;
     let engine = engine::Engine::new(commands, &options)?;

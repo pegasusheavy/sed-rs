@@ -130,8 +130,14 @@ pub enum ScriptSource {
 /// applying GNU sed's `-i[SUFFIX]` syntax and recording the order of the
 /// `-e`/`-f` scripts. Options may come after operands, as with GNU
 /// `getopt`; `--` ends the options.
-pub fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Options, clap::Error> {
-    let args = preprocess_args(raw);
+///
+/// `posixly_correct` says whether the `POSIXLY_CORRECT` environment variable
+/// is set: the first operand then ends the options too, and `--posix` is on.
+pub fn parse_args(
+    raw: impl IntoIterator<Item = OsString>,
+    posixly_correct: bool,
+) -> Result<Options, clap::Error> {
+    let args = preprocess_args(raw, posixly_correct);
     let mut matches = Options::command().try_get_matches_from(args)?;
 
     let mut order: Vec<(usize, ScriptSource)> = Vec::new();
@@ -150,6 +156,7 @@ pub fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Options, cl
     order.sort_by_key(|(index, _)| *index);
 
     let mut options = Options::from_arg_matches_mut(&mut matches)?;
+    options.posix |= posixly_correct;
     options.script_order = order.into_iter().map(|(_, source)| source).collect();
     Ok(options)
 }
@@ -285,8 +292,13 @@ fn parse_line_length(s: &str) -> Result<usize, std::convert::Infallible> {
 ///
 /// Values of `-e`, `-f`, `-l` and their long forms are left alone, so a
 /// script that happens to start with `-i` isn't mistaken for the option,
-/// and everything after `--` passes through untouched.
-pub fn preprocess_args(raw: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+/// and everything after `--` passes through untouched. With
+/// `operands_last`, so does everything from the first operand on, and a `--`
+/// is put before it.
+pub fn preprocess_args(
+    raw: impl IntoIterator<Item = OsString>,
+    operands_last: bool,
+) -> Vec<OsString> {
     // Short options that take no value and may be clustered.
     const FLAGS: &str = "nrEszub";
     // Short options whose value is the rest of the cluster or the next arg.
@@ -328,15 +340,17 @@ pub fn preprocess_args(raw: impl IntoIterator<Item = OsString>) -> Vec<OsString>
             result.push(arg);
             continue;
         }
-        let Some(cluster) = s.strip_prefix('-') else {
+        // Anything else is an operand, `-` alone (standard input) too.
+        let Some(cluster) = s.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            if operands_last {
+                result.push("--".into());
+                result.push(arg);
+                result.extend(raw);
+                break;
+            }
             result.push(arg);
             continue;
         };
-        if cluster.is_empty() {
-            // `-` alone is an operand (standard input).
-            result.push(arg);
-            continue;
-        }
 
         let mut rest = cluster;
         while let Some(c) = rest.chars().next() {
@@ -380,10 +394,27 @@ mod tests {
     }
 
     fn pre(list: &[&str]) -> Vec<String> {
-        preprocess_args(args(list))
+        preprocess_args(args(list), false)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn posixly_correct_stops_at_the_first_operand() {
+        let o = parse_args(
+            args(&["sed", "-n", "-e", "p", "file", "-s", "--", "x"]),
+            true,
+        )
+        .unwrap();
+        assert!(o.quiet && o.posix && !o.separate);
+        assert_eq!(o.args, args(&["file", "-s", "--", "x"]));
+        let o = parse_args(args(&["sed", "p", "-n"]), true).unwrap();
+        assert_eq!(o.args, args(&["p", "-n"]));
+        let o = parse_args(args(&["sed", "-", "-n"]), true).unwrap();
+        assert_eq!(o.args, args(&["-", "-n"]));
+        let o = parse_args(args(&["sed", "-n", "--", "p"]), true).unwrap();
+        assert_eq!(o.args, args(&["p"]));
     }
 
     #[test]
@@ -425,7 +456,7 @@ mod tests {
             OsString::from_vec(b"-es/\xe9/e/".to_vec()),
             OsString::from("f"),
         ];
-        let o = parse_args(raw).unwrap();
+        let o = parse_args(raw, false).unwrap();
         assert!(o.quiet);
         assert_eq!(o.in_place.unwrap().as_bytes(), b".\xff");
         assert_eq!(o.args, args(&["f"]));
@@ -454,7 +485,7 @@ mod tests {
     fn option_values_may_start_with_a_hyphen() {
         // getopt gives a required option argument the next word, whatever
         // it looks like.
-        let o = parse_args(args(&["sed", "-e", "-p", "-e-q", "-f", "-"])).unwrap();
+        let o = parse_args(args(&["sed", "-e", "-p", "-e-q", "-f", "-"]), false).unwrap();
         assert_eq!(
             o.script_order,
             vec![
@@ -483,7 +514,7 @@ mod tests {
     #[test]
     fn line_length_is_read_like_atoi() {
         let len = |v: &str| {
-            parse_args(args(&["sed", "-l", v, "l"]))
+            parse_args(args(&["sed", "-l", v, "l"]), false)
                 .unwrap()
                 .line_length
         };
@@ -502,7 +533,7 @@ mod tests {
             std::fs::write(&f, file).unwrap();
             let mut argv = vec!["sed", "-f", f.to_str().unwrap()];
             argv.extend_from_slice(extra);
-            parse_args(args(&argv))
+            parse_args(args(&argv), false)
                 .unwrap()
                 .script_and_files()
                 .unwrap()
@@ -518,57 +549,64 @@ mod tests {
         // An escaped backslash at the end is not a continuation.
         assert_eq!(script(&[], "a foo\\\\\n"), b"a foo\\\\\n");
         // Every -e is a line of its own, even an empty one.
-        let o = parse_args(args(&["sed", "-e", "a\\", "-e", ""])).unwrap();
+        let o = parse_args(args(&["sed", "-e", "a\\", "-e", ""]), false).unwrap();
         assert_eq!(o.script_and_files().unwrap().0.to_bytes(), b"a\\\n\n");
     }
 
     #[test]
     fn repeated_flags_are_accepted() {
-        let o = parse_args(args(&[
-            "sed", "-E", "-r", "-n", "--quiet", "-l", "3", "-l", "4", "p",
-        ]))
+        let o = parse_args(
+            args(&[
+                "sed", "-E", "-r", "-n", "--quiet", "-l", "3", "-l", "4", "p",
+            ]),
+            false,
+        )
         .unwrap();
         assert!(o.extended_regexp && o.quiet);
         assert_eq!(o.line_length, Some(4));
         assert!(
-            parse_args(args(&[
-                "sed",
-                "--sandbox",
-                "--sandbox",
-                "-s",
-                "--separate",
-                "p"
-            ]))
+            parse_args(
+                args(&["sed", "--sandbox", "--sandbox", "-s", "--separate", "p"]),
+                false
+            )
             .is_ok()
         );
     }
 
     #[test]
     fn long_option_abbreviations() {
-        let o = parse_args(args(&["sed", "--qui", "--exp", "-p", "--regexp-e", "f"])).unwrap();
+        let o = parse_args(
+            args(&["sed", "--qui", "--exp", "-p", "--regexp-e", "f"]),
+            false,
+        )
+        .unwrap();
         assert!(o.quiet && o.extended_regexp);
         assert_eq!(o.script_order, vec![ScriptSource::Expression("-p".into())]);
         assert_eq!(o.args, args(&["f"]));
-        assert!(parse_args(args(&["sed", "--exp=p"])).is_ok());
+        assert!(parse_args(args(&["sed", "--exp=p"]), false).is_ok());
     }
 
     #[test]
     fn options_after_operands() {
-        let o = parse_args(args(&["sed", "p", "file", "-n"])).unwrap();
+        let o = parse_args(args(&["sed", "p", "file", "-n"]), false).unwrap();
         assert!(o.quiet);
         assert_eq!(o.args, args(&["p", "file"]));
     }
 
     #[test]
     fn double_dash_ends_options() {
-        let o = parse_args(args(&["sed", "p", "--", "-n"])).unwrap();
+        let o = parse_args(args(&["sed", "p", "--", "-n"]), false).unwrap();
         assert!(!o.quiet);
         assert_eq!(o.args, args(&["p", "-n"]));
     }
 
     #[test]
     fn scripts_keep_command_line_order() {
-        let o = parse_args(args(&["sed", "-f", "a.sed", "-e", "p", "-f", "b.sed"])).unwrap();
+        let o = parse_args(
+            args(&["sed", "-f", "a.sed", "-e", "p", "-f", "b.sed"]),
+            false,
+        )
+        .unwrap();
         assert_eq!(
             o.script_order,
             vec![
@@ -581,7 +619,7 @@ mod tests {
 
     #[test]
     fn empty_script_is_accepted() {
-        let o = parse_args(args(&["sed", "", "file"])).unwrap();
+        let o = parse_args(args(&["sed", "", "file"]), false).unwrap();
         let (script, files) = o.script_and_files().unwrap();
         assert_eq!(script.to_bytes(), b"\n");
         assert_eq!(files, vec![PathBuf::from("file")]);
@@ -589,13 +627,13 @@ mod tests {
 
     #[test]
     fn missing_script_is_a_usage_error() {
-        let o = parse_args(args(&["sed"])).unwrap();
+        let o = parse_args(args(&["sed"]), false).unwrap();
         assert!(matches!(o.script_and_files(), Err(crate::Error::Usage(_))));
     }
 
     #[test]
     fn unknown_option_is_an_error() {
-        assert!(parse_args(args(&["sed", "--bogus", "p"])).is_err());
-        assert!(parse_args(args(&["sed", "-k", "p"])).is_err());
+        assert!(parse_args(args(&["sed", "--bogus", "p"]), false).is_err());
+        assert!(parse_args(args(&["sed", "-k", "p"]), false).is_err());
     }
 }

@@ -3743,6 +3743,25 @@ mod tests {
     }
 
     #[test]
+    fn text_ends_before_its_escapes_are_decoded() {
+        // GNU sed 4.9.
+        assert_eq!(run_sed("a\\\\\nx", "a\nb\n"), "\n\na\n\n");
+        assert_eq!(run_sed("a\\\\\\\nx", "a\n"), "a\n\\\nx\n");
+        assert_eq!(run_sed("a\\\\x", "a\n"), "a\nx\n");
+        assert_eq!(run_sed("a x\\c\np", "a\n"), "a\na\nxJ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e_reads_its_command_like_text() {
+        // GNU sed 4.9.
+        assert_eq!(run_sed("1e echo a\\\necho b", "x\n"), "a\nb\nx\n");
+        assert_eq!(run_sed("1e echo a\\necho b", "x\n"), "a\nb\nx\n");
+        assert_eq!(run_sed("1e\\\necho a", "x\n"), "a\nx\n");
+        assert_eq!(run_sed("1e echo a }", "x\n"), "a }\nx\n");
+    }
+
+    #[test]
     fn posix_mode_keeps_backslashes_in_brackets() {
         // GNU sed 4.9 --posix.
         let posix = |script: &str, input: &str| {
