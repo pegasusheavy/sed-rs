@@ -1446,6 +1446,7 @@ struct Input<'r> {
     bad_input: bool,
 }
 
+#[cfg(unix)]
 impl Drop for Input<'_> {
     /// Give back the part of standard input that was read but not used:
     /// the reader's buffer and a line read ahead from it. This only works
