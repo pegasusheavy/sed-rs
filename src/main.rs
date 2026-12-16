@@ -45,6 +45,7 @@ fn run(options: &cli::Options) -> Result<i32> {
 
     let mut options = options.clone();
     options.quiet |= command::script_requests_quiet(&script);
+    options.posix |= std::env::var_os("POSIXLY_CORRECT").is_some();
 
     let commands = command::parse_chunks(&script, &chunk_ends)?;
     let engine = engine::Engine::new(commands, &options)?;

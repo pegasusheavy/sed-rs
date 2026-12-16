@@ -48,35 +48,117 @@ pub(crate) fn control_char(c: char) -> Option<u32> {
     c.is_ascii().then(|| (c.to_ascii_uppercase() as u32) ^ 0x40)
 }
 
+/// GNU's message for `\c\` followed by anything but another backslash.
+pub(crate) const RECURSIVE_CONTROL: &str = "recursive escaping after \\c not allowed";
+
 /// Decode the `X` of `\cX` at `chars[*i]`, advancing past it. `\c\\` (an
 /// escaped backslash) is control-backslash, 0x1C, and uses both
-/// backslashes.
-pub(crate) fn parse_control(chars: &[char], i: &mut usize) -> Option<u32> {
-    let c = *chars.get(*i)?;
-    let v = control_char(c)?;
+/// backslashes; any other escape there (`\c\d`) is an error, as in GNU.
+/// `None` if nothing that can be a control character follows.
+pub(crate) fn parse_control(chars: &[char], i: &mut usize) -> Result<Option<u32>, String> {
+    let Some((&c, v)) = chars.get(*i).and_then(|c| Some((c, control_char(*c)?))) else {
+        return Ok(None);
+    };
     *i += 1;
-    if c == '\\' && chars.get(*i) == Some(&'\\') {
-        *i += 1;
+    if c == '\\' {
+        match chars.get(*i) {
+            Some('\\') => *i += 1,
+            Some('\n') | None => {}
+            Some(_) => return Err(RECURSIVE_CONTROL.into()),
+        }
     }
-    Some(v)
+    Ok(Some(v))
 }
 
-/// Emit a character given by numeric value outside a bracket expression.
-/// Values above 0x7F are raw bytes, as in GNU sed, so they match that
-/// byte rather than the Unicode scalar with the same number.
-fn push_value(out: &mut String, v: u32) {
-    if (0x80..=0xFF).contains(&v) {
-        out.push_str(&format!("(?-u:\\x{v:02X})"));
-    } else {
-        out.push_str(&format!("\\x{{{v:X}}}"));
+/// Replace the `\xHH`, `\oNNN`, `\dNNN` and `\cX` escapes of a pattern with
+/// the characters they stand for. As in GNU sed this happens before the
+/// pattern is read as a regex, so the character has its usual meaning there:
+/// `a\x2a` is `a*`, and `\x5e` is an anchor. Only a backslash inside a
+/// bracket expression is kept literal. Values above 0x7F are bytes, and
+/// neighbouring ones that make up a UTF-8 character become that character.
+fn expand_char_escapes(pattern: &str) -> Result<String, String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut in_bracket = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match (c, chars.get(i).copied()) {
+            ('\\', Some(kind @ ('x' | 'o' | 'd' | 'c'))) => {
+                let mut after = i + 1;
+                let value = if kind == 'c' {
+                    parse_control(&chars, &mut after)?
+                } else {
+                    parse_escape_value(kind, &chars, &mut after)
+                };
+                match value.and_then(|v| u8::try_from(v).ok()) {
+                    Some(b'\\') if in_bracket => out.push_str("\\\\"),
+                    Some(b'\\') => {
+                        // It escapes what follows, but isn't itself decoded
+                        // again: `\x5cn` is an escaped `n`, not a newline.
+                        match chars.get(after) {
+                            Some(&c) if "afnrtvxodc".contains(c) => {
+                                out.push(c);
+                                after += 1;
+                            }
+                            _ => out.push('\\'),
+                        }
+                    }
+                    Some(b) if b.is_ascii() => out.push(char::from(b)),
+                    Some(b) => out.push(crate::raw::raw_char(b)),
+                    None => {
+                        out.push(c);
+                        out.push(kind);
+                        after = i + 1;
+                    }
+                }
+                i = after;
+            }
+            // Any other escape is left alone, both characters of it. In a
+            // bracket expression only `\\` is one.
+            ('\\', Some(next)) if !in_bracket || next == '\\' => {
+                out.push(c);
+                out.push(next);
+                i += 1;
+            }
+            ('[', Some(kind @ (':' | '.' | '='))) if in_bracket => {
+                // `[:alpha:]` and the like: its `]` doesn't end the bracket
+                // expression.
+                let end = (i + 1..chars.len())
+                    .find(|&j| chars[j] == kind && chars.get(j + 1) == Some(&']'))
+                    .map_or(chars.len(), |j| j + 2);
+                out.push(c);
+                out.extend(&chars[i..end]);
+                i = end;
+            }
+            ('[', _) if !in_bracket => {
+                in_bracket = true;
+                out.push(c);
+                // A `]` first in the list is a member.
+                for first in ['^', ']'] {
+                    if chars.get(i) == Some(&first) {
+                        out.push(first);
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                if c == ']' {
+                    in_bracket = false;
+                }
+                out.push(c);
+            }
+        }
     }
+    Ok(crate::raw::decode(&crate::raw::encode(&out)))
 }
 
 /// Push `c` as a literal, escaping it if the regex crate would read it as
 /// syntax.
 fn push_literal(out: &mut String, c: char) {
     if let Some(b) = crate::raw::raw_byte(c) {
-        push_value(out, u32::from(b));
+        out.push_str(&format!("(?-u:\\x{b:02X})"));
         return;
     }
     let mut buf = [0u8; 4];
@@ -214,7 +296,7 @@ pub(crate) fn translate_pattern_full(
     null_data: bool,
 ) -> Result<Translated, String> {
     const BAD_REPEAT: &str = "Invalid preceding regular expression";
-    let chars: Vec<char> = pattern.chars().collect();
+    let chars: Vec<char> = expand_char_escapes(pattern)?.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut i = 0;
     // BRE bookkeeping: `^` anchors and a leading `*` is literal only at the
@@ -241,18 +323,11 @@ pub(crate) fn translate_pattern_full(
                 let next = chars[i + 1];
                 i += 2;
                 match next {
-                    'x' | 'o' | 'd' => match parse_escape_value(next, &chars, &mut i) {
-                        Some(v) => push_value(&mut out, v),
-                        // Bare `\d` keeps the Rust regex digit-class
-                        // meaning; `\x`/`\o` degrade to the letter.
-                        None if next == 'd' => out.push_str("\\d"),
-                        None => out.push(next),
-                    },
-                    'c' => match parse_control(&chars, &mut i) {
-                        Some(v) => push_value(&mut out, v),
-                        None if i >= chars.len() => return Err("Trailing backslash".into()),
-                        None => out.push('c'),
-                    },
+                    // `\x`, `\o`, `\d` and `\c` with a value are gone by now
+                    // (see `expand_char_escapes`). Bare `\d` keeps the Rust
+                    // regex digit-class meaning; the others are the letter.
+                    'd' => out.push_str("\\d"),
+                    'c' if i >= chars.len() => return Err("Trailing backslash".into()),
                     '(' if !extended => {
                         out.push('(');
                         groups.push((item_start, char_steps));
@@ -339,10 +414,7 @@ pub(crate) fn translate_pattern_full(
                 }
             }
             '\\' => {
-                // Trailing backslash: pass through, regex will reject it.
-                out.push('\\');
-                i += 1;
-                next_piece = Piece::None;
+                return Err("Trailing backslash".into());
             }
             '\n' => {
                 out.push_str("\\n");
@@ -514,7 +586,7 @@ fn is_simple_bracket(bracket: &[char]) -> bool {
 /// POSIX reads a bracket expression differently from the regex crate:
 ///
 /// * A `]` first in the list (after an optional `^`) is a member.
-/// * `[:class:]` is copied; `[=c=]` and `[.c.]` become the character `c`.
+/// * `[:class:]` becomes its Unicode members (see [`posix_class`]); `[=c=]` and `[.c.]` become the character `c`.
 /// * A `[` that doesn't open one of those is an ordinary member, and so are
 ///   `&`, `~` and a second `-`, which the regex crate would read as class
 ///   set operators.
@@ -559,7 +631,7 @@ fn translate_bracket(
             let name: String = chars[start..end.min(chars.len())].iter().collect();
             let mut name_chars = name.chars();
             let terminated = end < chars.len();
-            if terminated && kind == ':' && !POSIX_CLASSES.contains(&name.as_str()) {
+            if terminated && kind == ':' && posix_class(&name).is_none() {
                 return Err("Invalid character class name".into());
             }
             if terminated && kind != ':' && name.chars().count() != 1 {
@@ -578,7 +650,8 @@ fn translate_bracket(
                     ranges.class(&mut members, &class_escape(single))?;
                 }
                 _ => {
-                    ranges.class(&mut members, &format!("[{kind}{name}{kind}]"))?;
+                    // Unterminated ones are caught below as an unclosed `[`.
+                    ranges.class(&mut members, posix_class(&name).unwrap_or_default())?;
                 }
             }
         } else if c == ']' {
@@ -588,7 +661,7 @@ fn translate_bracket(
         } else if c == '\\' {
             *i += 1;
             let next = chars.get(*i).copied();
-            let value = match next {
+            match next {
                 Some(e @ ('n' | 't' | 'r' | 'f' | 'v' | 'a')) => {
                     *i += 1;
                     let ch = match e {
@@ -600,52 +673,20 @@ fn translate_bracket(
                         _ => '\x07',
                     };
                     ranges.member(&mut members, ch, &format!("\\{e}"))?;
-                    None
                 }
-                Some(e @ ('x' | 'o' | 'd')) => {
-                    let mut j = *i + 1;
-                    let v = parse_escape_value(e, chars, &mut j);
-                    if v.is_some() {
-                        *i = j;
-                    }
-                    Some(v)
-                }
-                Some('c') => {
-                    let mut j = *i + 1;
-                    let v = parse_control(chars, &mut j);
-                    if v.is_some() {
-                        *i = j;
-                    }
-                    Some(v)
-                }
+                // Without a valid value (`expand_char_escapes` took the
+                // others) GNU drops the backslash, and the letter is read
+                // as a member next.
+                Some('x' | 'o' | 'd' | 'c') => {}
                 Some('\\') => {
                     // `\\` is one backslash (GNU: `[\\n]` is `\` and `n`).
                     *i += 1;
                     ranges.member(&mut members, '\\', "\\\\")?;
-                    None
                 }
                 _ => {
                     // A literal backslash; what follows is read normally.
                     ranges.member(&mut members, '\\', "\\\\")?;
-                    None
                 }
-            };
-            match value {
-                // `\x` etc. without a valid value: GNU drops the backslash,
-                // and the letter is read as a member next.
-                Some(None) => {}
-                // A byte above 0x7F: in a UTF-8 locale GNU joins it with the
-                // escaped bytes after it into one character, and a byte
-                // that doesn't form one matches nothing.
-                Some(Some(v)) if v >= 0x80 => match escaped_utf8_char(v, chars, i) {
-                    Some(ch) => ranges.member(&mut members, ch, &class_escape(ch))?,
-                    None => ranges.dropped(chars, *i)?,
-                },
-                Some(Some(v)) => {
-                    let ch = char::from_u32(v).unwrap_or('\0');
-                    ranges.member(&mut members, ch, &format!("\\x{{{v:X}}}"))?;
-                }
-                None => {}
             }
         } else {
             *i += 1;
@@ -774,43 +815,28 @@ fn class_escape(c: char) -> String {
     }
 }
 
-/// The character a byte above 0x7F from a bracket escape starts, with the
-/// continuation bytes given by the escapes that follow it at `chars[*i..]`
-/// (consumed on success), or `None` if they don't form a valid UTF-8
-/// character (the escapes after it are then left to be read).
-fn escaped_utf8_char(lead: u32, chars: &[char], i: &mut usize) -> Option<char> {
-    let lead = u8::try_from(lead).ok()?;
-    let len = match lead {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
+/// The members of a POSIX character class, in Rust regex class syntax, or
+/// `None` if there is no such class. They cover Unicode, as glibc's classes
+/// do in a UTF-8 locale (the regex crate's own `[:alpha:]` is ASCII only):
+/// digits of other scripts are letters, and everything printable that is
+/// neither a letter nor a blank is punctuation.
+fn posix_class(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "alnum" => r"\p{Alphabetic}\p{Nd}",
+        "alpha" => r"\p{Alphabetic}[\p{Nd}&&[^0-9]]",
+        "blank" => r"\t[\p{Zs}&&[^\x{A0}\x{2007}\x{202F}]]",
+        "cntrl" => r"\p{Cc}\x{2028}\x{2029}",
+        "digit" => "0-9",
+        "graph" => r"[^\p{Cc}\p{Cn}\p{Z}]\x{A0}\x{2007}\x{202F}",
+        "lower" => r"\p{Lowercase}",
+        "print" => r"[^\p{Cc}\p{Cn}\x{2028}\x{2029}]",
+        "punct" => r"[^\p{Alphabetic}\p{Nd}\p{Cc}\p{Cn}\p{Z}]\x{A0}\x{2007}\x{202F}",
+        "space" => r"[\s&&[^\x{85}\x{A0}\x{2007}\x{202F}]]",
+        "upper" => r"\p{Uppercase}\p{Lt}",
+        "xdigit" => "0-9A-Fa-f",
         _ => return None,
-    };
-    let mut buf = vec![lead];
-    let mut j = *i;
-    while buf.len() < len {
-        if chars.get(j) != Some(&'\\') {
-            return None;
-        }
-        let kind = *chars.get(j + 1)?;
-        if !matches!(kind, 'x' | 'o' | 'd') {
-            return None;
-        }
-        let mut k = j + 2;
-        let b = u8::try_from(parse_escape_value(kind, chars, &mut k)?).ok()?;
-        buf.push(b);
-        j = k;
-    }
-    let ch = std::str::from_utf8(&buf).ok()?.chars().next()?;
-    *i = j;
-    Some(ch)
+    })
 }
-
-/// The POSIX character class names (all of which the regex crate knows).
-const POSIX_CLASSES: [&str; 12] = [
-    "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
-    "upper", "xdigit",
-];
 
 #[cfg(test)]
 mod tests {
@@ -938,10 +964,12 @@ mod tests {
 
     #[test]
     fn char_escapes_both_modes() {
-        assert_eq!(translate_pattern(r"\x41", false), r"\x{41}");
-        assert_eq!(translate_pattern(r"\o101", false), r"\x{41}");
-        assert_eq!(translate_pattern(r"\d065", false), r"\x{41}");
-        assert_eq!(translate_pattern(r"\x41", true), r"\x{41}");
+        assert_eq!(translate_pattern(r"\x41", false), "A");
+        assert_eq!(translate_pattern(r"\o101", false), "A");
+        assert_eq!(translate_pattern(r"\d065", false), "A");
+        assert_eq!(translate_pattern(r"\x41", true), "A");
+        // The character has its usual regex meaning.
+        assert_eq!(translate_pattern(r"a\x2a\x28", false), r"a*\(");
     }
 
     #[test]
@@ -954,7 +982,7 @@ mod tests {
     fn bracket_expression_verbatim() {
         assert_eq!(translate_pattern("[a+?(]", false), "[a+?(]");
         assert_eq!(translate_pattern("[^]a]", false), r"[^\]a]");
-        assert_eq!(translate_pattern("[[:alpha:]+]", false), "[[:alpha:]+]");
+        assert_eq!(translate_pattern("[[:digit:]+]", false), "[0-9+]");
     }
 
     #[test]
@@ -989,10 +1017,10 @@ mod tests {
 
     #[test]
     fn bracket_char_escapes_and_raw_bytes() {
-        assert_eq!(translate_pattern(r"[\x41]", false), r"[\x{41}]");
+        assert_eq!(translate_pattern(r"[\x41]", false), "[A]");
         assert_eq!(translate_pattern(r"[\xff]", false), r"[^\x00-\x{10FFFF}]");
         assert_eq!(translate_pattern(r"[\xc3\xa9]", false), "[é]");
-        assert_eq!(translate_pattern(r"[\cA]", false), r"[\x{1}]");
+        assert_eq!(translate_pattern(r"[\cA]", false), "[\u{1}]");
     }
 
     #[test]

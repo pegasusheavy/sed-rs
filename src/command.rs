@@ -1,4 +1,4 @@
-use crate::bre::{parse_control, parse_escape_value};
+use crate::bre::{RECURSIVE_CONTROL, parse_control, parse_escape_value};
 use crate::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -167,6 +167,32 @@ pub fn script_requests_quiet(script: &str) -> bool {
     // GNU sed 4.9 goes quiet whenever the script starts with `#n`
     // (`#np` and `#n p` included); the rest of that line is a comment.
     script.starts_with("#n")
+}
+
+/// The GNU sed version whose behaviour this crate follows, for `v`.
+const GNU_VERSION: &str = "4.9";
+
+/// Whether `version` is newer than [`GNU_VERSION`], compared as GNU sed
+/// does (`strverscmp`): byte by byte, except that runs of digits compare as
+/// numbers (4.10 is newer than 4.9) unless they start with a zero.
+fn is_newer_version(version: &str) -> bool {
+    let (a, b) = (version.as_bytes(), GNU_VERSION.as_bytes());
+    let Some(at) = (0..a.len()).find(|&i| a.get(i) != b.get(i)) else {
+        // Equal, or a prefix of it.
+        return false;
+    };
+    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    let run = at
+        - a[..at]
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+    let (len_a, len_b) = (digits(&a[run..]), digits(&b[run..]));
+    if len_a > 0 && len_b > 0 && a[run] != b'0' && len_a != len_b {
+        return len_a > len_b;
+    }
+    a[at..] > b[at..]
 }
 
 struct Parser {
@@ -351,9 +377,11 @@ impl Parser {
             't' => Command::BranchIfSub(self.parse_label()),
             'T' => Command::BranchIfNotSub(self.parse_label()),
             // GNU `v [version]` asserts a minimum sed version and enables
-            // GNU extensions. They are always on here, so it's a no-op.
+            // GNU extensions, which are always on here.
             'v' => {
-                let _ = self.parse_label();
+                if self.parse_label().is_some_and(|v| is_newer_version(&v)) {
+                    return err("expected newer version of sed");
+                }
                 Command::Noop
             }
             '#' => {
@@ -470,11 +498,11 @@ impl Parser {
             Some(c) if c.is_ascii_digit() => {
                 let n = self.parse_number();
                 if self.consume_if('~') {
-                    let step = self.parse_number();
-                    if n == 0 && step == 0 {
-                        return err("invalid usage of line address 0");
-                    }
-                    Ok(Some(Address::Step { first: n, step }))
+                    // `N~0` is line N, with the same rules for line 0 (GNU).
+                    Ok(Some(match self.parse_number() {
+                        0 => Address::Line(n),
+                        step => Address::Step { first: n, step },
+                    }))
                 } else {
                     Ok(Some(Address::Line(n)))
                 }
@@ -605,6 +633,9 @@ impl Parser {
                     // An escaped delimiter is literal, even `n` (GNU).
                     Some(c) if c == delim => s.push(c),
                     Some('n' | '\n') => s.push('\n'),
+                    // The `\n` here would otherwise be read as a newline
+                    // first, which `\c` accepts.
+                    Some('c') if self.looking_at("\\n") => return err(RECURSIVE_CONTROL),
                     Some(c) => {
                         s.push('\\');
                         s.push(c);
@@ -678,23 +709,44 @@ impl Parser {
                 Some('\\') => match self.advance() {
                     None => return err("unterminated `y' command"),
                     Some(c) if c == delim => s.push(c),
-                    Some(c) => s.push(self.decode_char_escape(c)),
+                    // An escaped newline is a newline before `\c` sees it:
+                    // control-newline is `J` (GNU).
+                    Some('c') if self.looking_at("\\\n") => {
+                        self.pos += 2;
+                        s.push('J');
+                    }
+                    Some(c) => s.push(self.decode_char_escape(c)?),
                 },
                 Some(c) => s.push(c),
             }
         }
     }
 
-    /// Decode the character after a backslash in text that is not a regex:
-    /// GNU's `\a \f \n \r \t \v`, `\cX`, `\dNNN`, `\oNNN` and `\xHH`; any
-    /// other character stands for itself (so `\\` is a backslash).
+    /// Whether the backslash of a `\c\` about to be read is the last
+    /// character of its line.
+    fn control_ends_line(&self) -> bool {
+        matches!(self.chars.get(self.pos + 1), None | Some('\n'))
+    }
+
+    /// Whether the unread script starts with `text`.
+    fn looking_at(&self, text: &str) -> bool {
+        self.chars[self.pos..]
+            .iter()
+            .copied()
+            .take(text.chars().count())
+            .eq(text.chars())
+    }
+
     /// Whether the next char is the newline that ends a script piece.
     fn at_piece_end(&self) -> bool {
         self.peek() == Some('\n') && self.chunk_ends.contains(&self.pos)
     }
 
-    fn decode_char_escape(&mut self, c: char) -> char {
-        match c {
+    /// Decode the character after a backslash in text that is not a regex:
+    /// GNU's `\a \f \n \r \t \v`, `\cX`, `\dNNN`, `\oNNN` and `\xHH`; any
+    /// other character stands for itself (so `\\` is a backslash).
+    fn decode_char_escape(&mut self, c: char) -> Result<char> {
+        Ok(match c {
             'a' => '\x07',
             'f' => '\x0C',
             'n' => '\n',
@@ -703,7 +755,10 @@ impl Parser {
             'v' => '\x0B',
             'c' => {
                 let mut i = self.pos;
-                match parse_control(&self.chars, &mut i).and_then(char::from_u32) {
+                match parse_control(&self.chars, &mut i)
+                    .map_err(Error::Parse)?
+                    .and_then(char::from_u32)
+                {
                     Some(ch) => {
                         self.pos = i;
                         ch
@@ -726,7 +781,7 @@ impl Parser {
                 }
             }
             other => other,
-        }
+        })
     }
 
     /// Parse content between delimiters for s/// replacement strings.
@@ -907,8 +962,19 @@ impl Parser {
                 Some('\\') => match self.advance() {
                     None => break,
                     Some('\n') => text.push('\n'),
+                    Some('c') if self.peek() == Some('\\') && self.control_ends_line() => {
+                        self.advance();
+                        let ends_piece = self.peek().is_none() || self.at_piece_end();
+                        if !ends_piece {
+                            return err(RECURSIVE_CONTROL);
+                        }
+                        self.advance();
+                        // GNU: `\c\` ending the script stays as it is, and
+                        // before another `-e` it is control-newline.
+                        text.push_str(if self.peek().is_none() { "\\c" } else { "J" });
+                    }
                     Some(c) => {
-                        let ch = self.decode_char_escape(c);
+                        let ch = self.decode_char_escape(c)?;
                         text.push(ch);
                     }
                 },
@@ -1503,6 +1569,20 @@ mod tests {
         let cmds = parse("1i\np").unwrap();
         assert!(matches!(&cmds[0].command, Command::Insert(t) if t == "\n"));
         assert!(matches!(cmds[1].command, Command::Print));
+        // `v` rejects versions newer than GNU sed 4.9 (checked against it).
+        for v in [
+            "", "0", "4", "4.2", "4.9", "4.09", "04.9", "4-1", "3.99", "4.8.9",
+        ] {
+            assert!(parse(&format!("v {v}")).is_ok(), "{v}");
+        }
+        for v in [
+            "5", "10", "4.10", "4.90", "4.9.1", "4.9x", "45", "4x", "4.a", "x",
+        ] {
+            assert!(
+                parse_err(&format!("v {v}")).contains("newer version"),
+                "{v}"
+            );
+        }
         // A label ends at a comment.
         let cmds = parse("bx#c\np;:x#d").unwrap();
         assert!(matches!(&cmds[0].command, Command::Branch(Some(l)) if l == "x"));

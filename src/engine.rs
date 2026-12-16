@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use regex::bytes::{Captures, Regex, RegexBuilder};
@@ -203,7 +203,6 @@ enum RangeState {
 enum Appended {
     /// `a` text, written as is.
     Text(Vec<u8>),
-    /// A line from `R`, written with a newline.
     /// An `R` line, with whether it ended in a delimiter (the file's last
     /// line may not: GNU then writes it without one).
     Line(Vec<u8>, bool),
@@ -323,6 +322,11 @@ fn strerror(e: &io::Error) -> String {
     }
 }
 
+/// The fatal error for a file of `r` or `R` that opened but can't be read.
+fn read_error(path: &Path, e: &io::Error) -> Error {
+    Error::Fatal(format!("read error on {}: {}", path.display(), strerror(e)))
+}
+
 impl Engine {
     pub fn new(parsed: Vec<SedCommand>, options: &Options) -> Result<Self> {
         let mut compiler = Compiler {
@@ -351,7 +355,7 @@ impl Engine {
             null_data: options.null_data,
             separate: options.separate,
             unbuffered: options.unbuffered,
-            posix: options.posix || std::env::var_os("POSIXLY_CORRECT").is_some(),
+            posix: options.posix,
             follow_symlinks: options.follow_symlinks,
             line_length: options.line_length.unwrap_or(DEFAULT_LINE_LENGTH),
         })
@@ -904,7 +908,10 @@ impl Engine {
                 if let Some(reader) = reader {
                     let mut line = Vec::new();
                     let delimiter = self.delimiter();
-                    if reader.read_until(delimiter, &mut line).unwrap_or(0) > 0 {
+                    let read = reader
+                        .read_until(delimiter, &mut line)
+                        .map_err(|e| read_error(path, &e))?;
+                    if read > 0 {
                         let chomped = line.last() == Some(&delimiter);
                         if chomped {
                             line.pop();
@@ -986,10 +993,15 @@ impl Engine {
         data: &[u8],
         chomped: bool,
     ) -> Result<()> {
+        let w = &mut ctx.wfiles[index];
         if ctx.wfile_is_stdout[index] {
-            out.pattern(data, chomped)?;
+            // The same stream, but GNU tracks a missing final newline apart
+            // for each: `printf b | sed 'w /dev/stdout'` writes `bb`.
+            std::mem::swap(&mut out.missing_newline, &mut w.missing_newline);
+            let written = out.pattern(data, chomped);
+            std::mem::swap(&mut out.missing_newline, &mut w.missing_newline);
+            written?;
         } else {
-            let w = &mut ctx.wfiles[index];
             w.pattern(data, chomped)?;
             if self.unbuffered {
                 w.flush()?;
@@ -1063,6 +1075,11 @@ impl Engine {
                                 // `addr1,~N` ends at the *next* multiple of N,
                                 // even if addr1 is one (GNU: `4,~4` is 4-8).
                                 CompiledAddress::MultipleOf(n) => *n == 0,
+                                // `addr1,first~step` is checked at once (GNU:
+                                // `2,0~2` is line 2).
+                                CompiledAddress::Step { .. } => {
+                                    self.addr_matches_line(end, state, input)?
+                                }
                                 _ => false,
                             };
                             if one_line {
@@ -1114,11 +1131,7 @@ impl Engine {
                 re.re.is_match(&state.pattern_space)
             }
             CompiledAddress::Step { first, step } => {
-                if *step == 0 {
-                    state.line_number == *first
-                } else {
-                    state.line_number >= *first && (state.line_number - first) % step == 0
-                }
+                state.line_number >= *first && (state.line_number - first) % step == 0
             }
             // Only valid as the end of a range, which is handled above.
             CompiledAddress::Following(_) | CompiledAddress::MultipleOf(_) => false,
@@ -1132,9 +1145,15 @@ impl Engine {
                 Appended::Line(line, true) => out.line(&line)?,
                 // As read: GNU adds no delimiter, now or before what follows.
                 Appended::Line(line, false) => out.raw(&line)?,
-                // A missing or unreadable file is silently ignored (POSIX).
+                // A file that can't be opened is ignored (POSIX), though GNU
+                // still ends an unterminated last line. One that can't be
+                // read, such as a directory, is an error.
                 Appended::File(path) => {
-                    if let Ok(content) = fs::read(&path) {
+                    out.terminate()?;
+                    if let Ok(mut file) = fs::File::open(&path) {
+                        let mut content = Vec::new();
+                        file.read_to_end(&mut content)
+                            .map_err(|e| read_error(&path, &e))?;
                         out.raw(&content)?;
                     }
                 }
@@ -1179,9 +1198,6 @@ fn run_shell(command: &[u8]) -> Result<Vec<u8>> {
         .stdout)
 }
 
-/// The backup file name for `-i SUFFIX`: the file name with `SUFFIX`
-/// appended, or, if `SUFFIX` contains `*`, `SUFFIX` with every `*` replaced
-/// by the file name.
 /// The backup name for `target`: `suffix` appended to its file name, or,
 /// if `suffix` contains `*`, `suffix` with each `*` replaced by the file
 /// name. Built from bytes, so names that aren't UTF-8 survive.
@@ -1462,7 +1478,7 @@ fn push_value_bytes(out: &mut Vec<u8>, v: u32) {
 ///   \l \u    → lower-/upper-case the next character (GNU)
 ///   \E       → end \L / \U
 ///   \X       → X, for any other character (so `\\` and `\&` are literal)
-fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
+fn compile_replacement(replacement: &str) -> Result<Vec<ReplacePart>> {
     let chars: Vec<char> = replacement.chars().collect();
     let mut parts = Vec::new();
     let mut lit: Vec<u8> = Vec::new();
@@ -1515,7 +1531,7 @@ fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
             'a' => lit.push(0x07),
             'f' => lit.push(0x0C),
             'v' => lit.push(0x0B),
-            'c' => match parse_control(&chars, &mut i) {
+            'c' => match parse_control(&chars, &mut i).map_err(Error::Parse)? {
                 Some(v) => push_value_bytes(&mut lit, v),
                 // A `\c` ending the replacement is a backslash (GNU).
                 None if i >= chars.len() => lit.push(b'\\'),
@@ -1530,11 +1546,9 @@ fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
         }
     }
     flush(&mut lit, &mut parts);
-    parts
+    Ok(parts)
 }
 
-/// Apply a sed-style substitution. Returns the new pattern space, or
-/// `None` if nothing was replaced.
 /// Whether `pos` falls inside a valid multibyte UTF-8 character of `text`
 /// (after its first byte).
 fn inside_utf8_char(text: &[u8], pos: usize) -> bool {
@@ -1560,6 +1574,8 @@ fn inside_utf8_char(text: &[u8], pos: usize) -> bool {
     false
 }
 
+/// Apply a sed-style substitution. Returns the new pattern space, or
+/// `None` if nothing was replaced.
 fn apply_substitution(
     regex: &Regex,
     char_steps: bool,
@@ -1928,6 +1944,8 @@ impl Compiler {
             } => {
                 CompiledAddress::Regex(self.compile_regex(&pattern, case_insensitive, multiline)?)
             }
+            // `N~0` is line N (the parser already says so).
+            Address::Step { first, step: 0 } => CompiledAddress::Line(first),
             Address::Step { first, step } => CompiledAddress::Step { first, step },
             Address::Following(n) => CompiledAddress::Following(n),
             Address::MultipleOf(n) => CompiledAddress::MultipleOf(n),
@@ -1961,7 +1979,7 @@ impl Compiler {
                 }
                 let pattern =
                     self.compile_regex(&sub.pattern, sub.case_insensitive, sub.multiline)?;
-                let replacement = compile_replacement(&sub.replacement);
+                let replacement = compile_replacement(&sub.replacement)?;
                 if let Some(index) = pattern {
                     let groups = self.regexes[index].re.captures_len();
                     for part in &replacement {
@@ -3229,6 +3247,79 @@ mod tests {
         assert_eq!(left("0~3,~2p;n"), "3 5 9 11 ");
         assert_eq!(left("/1/,~4{N;p}"), "1 2 3 4 5 6 10 11 ");
         assert_eq!(left("4,~4p"), "4 5 6 7 8 ");
+    }
+
+    #[test]
+    fn char_escapes_in_patterns_keep_their_regex_meaning() {
+        // GNU sed 4.9 decodes them before reading the regex.
+        assert_eq!(run_sed(r"s/a\x2a/X/", "aaa\n"), "X\n");
+        assert_eq!(run_sed(r"s/a\o056/X/", "ab\n"), "X\n");
+        assert_eq!(run_sed(r"s/\d094/X/", "a^c\n"), "Xa^c\n");
+        assert_eq!(run_sed(r"s/[a\x2dc]/X/g", "abc-\n"), "XXX-\n");
+        assert_eq!(run_sed(r"s/[\x5cn]/X/g", "a\\n\n"), "aXX\n");
+        assert_eq!(run_sed(r"s/\xc3\xa9*/X/", "ééa\n"), "Xa\n");
+        for script in [r"s/a\x5b/X/", r"s/a\x5c/X/", r"s/[\x5e]/X/"] {
+            script_err(script);
+        }
+        assert_eq!(run_sed(r"s/\x5cn/X/", "n\n"), "X\n");
+        assert_eq!(run_sed(r"a x\c\", "q\n"), "q\nx\\c\n");
+        assert_eq!(run_sed("y/x/\\c\\\n/", "x\n"), "J\n");
+        script_err(r"/\c\n/d");
+        script_err("a x\\c\\\n");
+        // `\c\` takes only another backslash, wherever escapes are decoded.
+        for script in [r"/\c\d/d", r"s/x/\c\d/", r"y/x/\c\d/", r"a x\c\d"] {
+            let msg = script_err(script).to_string();
+            assert!(msg.contains("recursive escaping"), "{script}: {msg}");
+        }
+    }
+
+    #[test]
+    fn posix_classes_cover_unicode() {
+        // GNU sed 4.9 in a UTF-8 locale.
+        let input = "xaé ß Ж 中 1 ٣ ¡€\u{a0}\u{3000}\n";
+        for (class, expected) in [
+            ("alpha", "XXX X X X 1 X ¡€\u{a0}\u{3000}\n"),
+            ("alnum", "XXX X X X X X ¡€\u{a0}\u{3000}\n"),
+            ("digit", "xaé ß Ж 中 X ٣ ¡€\u{a0}\u{3000}\n"),
+            ("upper", "xaé ß X 中 1 ٣ ¡€\u{a0}\u{3000}\n"),
+            ("lower", "XXX X Ж 中 1 ٣ ¡€\u{a0}\u{3000}\n"),
+            ("punct", "xaé ß Ж 中 1 ٣ XXX\u{3000}\n"),
+            ("space", "xaéXßXЖX中X1X٣X¡€\u{a0}X\n"),
+        ] {
+            assert_eq!(run_sed(&format!("s/[[:{class}:]]/X/g"), input), expected);
+        }
+        assert_eq!(run_sed("s/[^[:alpha:]é]/-/g", "aé1\n"), "aé-\n");
+    }
+
+    #[test]
+    fn step_address_as_range_end() {
+        // GNU sed 4.9: unlike a regex, it is checked on the first line too.
+        let input = "1\n2\n3\n4\n5\n6\n";
+        assert_eq!(run_sed_opts("2,0~2p", input, true), "2\n");
+        assert_eq!(run_sed_opts("3,0~4p", input, true), "3\n4\n");
+        assert_eq!(run_sed_opts("1,5~3p", input, true), "1\n2\n3\n4\n5\n");
+        assert_eq!(run_sed_opts("/5/,2~0p", input, true), "5\n");
+        assert_eq!(run_sed_opts("/2/,4~0p", input, true), "2\n3\n4\n");
+    }
+
+    #[test]
+    fn r_of_missing_file_or_directory() {
+        // GNU sed 4.9.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none");
+        assert_eq!(run_sed(&format!("r {}", missing.display()), "a"), "a\n");
+        for cmd in ["r", "R"] {
+            let script = format!("{cmd} {}", dir.path().display());
+            let err = crate::eval(&script, "a\n").unwrap_err().to_string();
+            assert!(err.contains("read error on"), "{err}");
+        }
+    }
+
+    #[test]
+    fn w_dev_stdout_tracks_its_own_missing_newline() {
+        // GNU sed 4.9.
+        assert_eq!(run_sed("w /dev/stdout", "a\nb"), "a\na\nbb");
+        assert_eq!(run_sed("w /dev/stdout\np", "a\nb"), "a\na\na\nbb\nb");
     }
 
     #[test]

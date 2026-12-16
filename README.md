@@ -115,7 +115,7 @@ When `q` or `Q` stops sed early, a seekable standard input (a file, as in `(sed 
 | Text | `a` (append), `i` (insert), `c` (change; on a range, the text replaces the whole range) |
 | Branching | `:label`, `b`, `t`, `T` |
 | Files | `r` (read file), `R` (read one line per cycle), `w` (write), `W` (write first line) |
-| GNU extensions | `F` (print input file name), `e` (execute shell command), `v` (require version — no-op) |
+| GNU extensions | `F` (print input file name), `e` (execute shell command), `v` (fail if the script needs a GNU `sed` newer than 4.9) |
 | Control / grouping | `q [EXIT]`, `Q [EXIT]`, `z` (zap), `{ … }` |
 
 Commands are separated by newlines or `;`. File names for `r`, `R`, `w`, `W` and `s///w` run to the end of the line, `;` included, as POSIX specifies; `w` files are created (emptied) before any input is read, and `/dev/stdout` and `/dev/stderr` are recognized.
@@ -182,15 +182,17 @@ assert_eq!(out, b"new new new\n");
 
 ## Regex dialect & differences from GNU sed
 
-Like GNU `sed`, patterns default to POSIX *basic* regular expressions (BRE): `\(...\)` groups, `\{m,n\}` is an interval, and bare `( ) { } + ? |` are literals (with the GNU extensions `\+`, `\?`, `\|`). Passing `-E`/`-r` (or `Sed::extended_regexp(true)` in the library) switches to *extended* REs, where the bare metacharacters are active. GNU's `\xHH` (hex), `\oNNN` (octal), and `\dNNN` (decimal) character escapes are interpreted in both patterns and `s///` replacements.
+Like GNU `sed`, patterns default to POSIX *basic* regular expressions (BRE): `\(...\)` groups, `\{m,n\}` is an interval, and bare `( ) { } + ? |` are literals (with the GNU extensions `\+`, `\?`, `\|`). Passing `-E`/`-r` (or `Sed::extended_regexp(true)` in the library) switches to *extended* REs, where the bare metacharacters are active. GNU's `\xHH` (hex), `\oNNN` (octal), and `\dNNN` (decimal) character escapes are interpreted in both patterns and `s///` replacements. In a pattern the character then has its usual regex meaning, as in GNU `sed`: `a\x2a` is `a*` (write `a\*` for a literal star).
 
 Patterns are translated to Rust [`regex`](https://docs.rs/regex) syntax and matched by that engine, which is where the remaining divergences from GNU `sed` come from:
 
 - **No backreferences in patterns.** The Rust `regex` engine is finite-automaton based, so `\1`-style backreferences *within a match* aren't available. Backreferences in the *replacement* text — `\1`, `&` — work as usual.
 - **Bracket ranges go by code point.** `[a-z]` is the characters from U+0061 to U+007A, as in GNU `sed` in the C locale; in a locale like en_US.UTF-8 GNU orders ranges by the locale's collation, so `[a-z]` there can also match some uppercase or accented letters.
 - **Alternation picks the first alternative that matches, not the longest.** POSIX (and GNU `sed`) take the longest match at the leftmost position; the `regex` crate takes the first alternative that succeeds there. They differ only when an earlier alternative matches a shorter prefix: `echo ab | sed -E 's/a|ab/X/'` gives `Xb` here and `X` in GNU `sed`. Put the longer alternative first (`ab|a`) to get the POSIX result.
-- **`\dNNN` needs digits.** A bare `\d` (no digits following) keeps the Rust regex meaning of "any digit" rather than being an error.
-- **No locales.** Text is always treated as UTF-8 (bytes that aren't UTF-8 pass through untouched). `l` shows printable ASCII as it is and every other byte, UTF-8 included, as `\ooo`, as GNU `sed` does. Bytes that aren't UTF-8 are matched only by naming them outside a bracket expression (`\xff`), never by `.` or a bracket expression, as in GNU `sed` in a UTF-8 locale: in a bracket, escaped bytes that form a UTF-8 character stand for it (`[\xc3\xa9]` is `[é]`), a byte that doesn't matches nothing, and such a byte as a range endpoint (`[\x80-\xff]`) is an "Invalid collation character" error.
+- **`\dNNN` needs digits.** A bare `\d` (no digits following) keeps the Rust regex meaning of "any digit"; GNU `sed` matches a `d`.
+- **No locales.** Text is always treated as UTF-8 (bytes that aren't UTF-8 pass through untouched), and `\w`, `[[:alpha:]]` and the other classes cover Unicode, as in GNU `sed` in a UTF-8 locale. `l` shows printable ASCII as it is and every other byte, UTF-8 included, as `\ooo`, as GNU `sed` does. Bytes that aren't UTF-8 are matched only by naming them outside a bracket expression (`\xff`), never by `.` or a bracket expression, as in GNU `sed` in a UTF-8 locale: in a bracket, escaped bytes that form a UTF-8 character stand for it (`[\xc3\xa9]` is `[é]`), a byte that doesn't matches nothing, and such a byte as a range endpoint (`[\x80-\xff]`) is an "Invalid collation character" error.
+- **`--posix` only changes conflicting behaviour.** GNU extensions (`0~2` addresses, the `I` and `M` flags, `T`, `F`, `z`, ...) still work with it; GNU `sed` rejects most of them.
+- **Case conversion goes past a NUL byte.** GNU's `\U`, `\L`, `\u` and `\l` stop converting at a NUL in the text.
 - **No `--debug`.** GNU's `--debug` option is not implemented.
 - **Error messages** say what is wrong but not where (GNU adds `-e expression #1, char N:`).
 

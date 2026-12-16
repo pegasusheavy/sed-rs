@@ -247,28 +247,20 @@ fn read_script_file(path: &std::path::Path) -> crate::Result<String> {
     } else {
         std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut bytes))
     };
-    read.map_err(|e| {
-        let msg = e.to_string();
-        let msg = msg.split(" (os error").next().unwrap_or(&msg).to_string();
-        crate::Error::Fatal(format!("couldn't open file {}: {msg}", path.display()))
-    })?;
+    if let Err(e) = read {
+        // GNU sed reads a directory as an empty script.
+        if e.kind() != std::io::ErrorKind::IsADirectory {
+            let msg = e.to_string();
+            let msg = msg.split(" (os error").next().unwrap_or(&msg);
+            return Err(crate::Error::Fatal(format!(
+                "couldn't open file {}: {msg}",
+                path.display()
+            )));
+        }
+    }
     Ok(crate::raw::decode(&bytes))
 }
 
-/// Pre-process raw CLI arguments to handle GNU sed's short options, which
-/// clap can't express directly:
-///
-/// ```text
-///   -i         → --in-place
-///   -i.bak     → --in-place=.bak     (the suffix must be attached)
-///   -ni.bak    → -n --in-place=.bak  (flags can be clustered before -i)
-///   -ne p      → -n -e p
-///   -nep       → -n -e p
-/// ```
-///
-/// Values of `-e`, `-f`, `-l` and their long forms are left alone, so a
-/// script that happens to start with `-i` isn't mistaken for the option,
-/// and everything after `--` passes through untouched.
 /// Read an `-l` value the way GNU sed does (C `atoi`): leading blanks, an
 /// optional sign, then digits; anything after them is ignored, no digits
 /// means 0, a negative length means 0 (never wrap), and a huge one
@@ -287,6 +279,20 @@ fn parse_line_length(s: &str) -> Result<usize, std::convert::Infallible> {
     Ok(if negative { 0 } else { n })
 }
 
+/// Pre-process raw CLI arguments to handle GNU sed's short options, which
+/// clap can't express directly:
+///
+/// ```text
+///   -i         → --in-place
+///   -i.bak     → --in-place=.bak     (the suffix must be attached)
+///   -ni.bak    → -n --in-place=.bak  (flags can be clustered before -i)
+///   -ne p      → -n -e p
+///   -nep       → -n -e p
+/// ```
+///
+/// Values of `-e`, `-f`, `-l` and their long forms are left alone, so a
+/// script that happens to start with `-i` isn't mistaken for the option,
+/// and everything after `--` passes through untouched.
 pub fn preprocess_args(raw: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     // Short options that take no value and may be clustered.
     const FLAGS: &str = "nrEszub";
@@ -385,6 +391,14 @@ mod tests {
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_directory_as_script_file_is_an_empty_script() {
+        // GNU sed 4.9: `sed -f .` copies its input.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_script_file(dir.path()).unwrap(), "");
+        assert!(read_script_file(&dir.path().join("missing")).is_err());
     }
 
     #[test]
