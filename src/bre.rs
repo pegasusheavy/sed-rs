@@ -410,7 +410,13 @@ pub(crate) fn translate_pattern_full(
                         out.push(next);
                     }
                     // Any other escaped character stands for itself.
-                    other => push_literal(&mut out, other),
+                    other => match crate::raw::joined(&chars[i - 1..]) {
+                        Some(whole) => {
+                            out.push(whole);
+                            i += crate::raw::JOINED_LEN - 1;
+                        }
+                        None => push_literal(&mut out, other),
+                    },
                 }
             }
             '\\' => {
@@ -528,8 +534,13 @@ pub(crate) fn translate_pattern_full(
                 next_piece = Piece::None;
             }
             c if crate::raw::raw_byte(c).is_some() => {
-                push_literal(&mut out, c);
-                i += 1;
+                if let Some(whole) = crate::raw::joined(&chars[i..]) {
+                    out.push(whole);
+                    i += crate::raw::JOINED_LEN;
+                } else {
+                    push_literal(&mut out, c);
+                    i += 1;
+                }
             }
             _ => {
                 out.push(c);
@@ -628,7 +639,12 @@ fn translate_bracket(
             while end < chars.len() && !(chars[end] == kind && chars.get(end + 1) == Some(&']')) {
                 end += 1;
             }
-            let name: String = chars[start..end.min(chars.len())].iter().collect();
+            let name = &chars[start..end.min(chars.len())];
+            let name: String = match crate::raw::joined(name) {
+                Some(whole) if name.len() == crate::raw::JOINED_LEN => whole.into(),
+                _ => name.iter().collect(),
+            };
+            let whole = end - start > 1;
             let mut name_chars = name.chars();
             let terminated = end < chars.len();
             if terminated && kind == ':' && posix_class(&name).is_none() {
@@ -640,7 +656,9 @@ fn translate_bracket(
             *i = (end + 2).min(chars.len());
             match (kind, name_chars.next(), name_chars.next()) {
                 // A non-UTF-8 script byte forms no character: nothing.
-                ('.' | '=', Some(single), None) if crate::raw::raw_byte(single).is_some() => {
+                ('.' | '=', Some(single), None)
+                    if !whole && crate::raw::raw_byte(single).is_some() =>
+                {
                     ranges.dropped(chars, *i)?;
                 }
                 ('.', Some(single), None) => {
@@ -706,7 +724,14 @@ fn translate_bracket(
                 }
                 // A script byte that isn't UTF-8 forms no character: like an
                 // escaped one, it matches nothing, and can't end a range.
-                c if crate::raw::raw_byte(c).is_some() => ranges.dropped(chars, *i)?,
+                c if crate::raw::raw_byte(c).is_some() => {
+                    if let Some(whole) = crate::raw::joined(&chars[*i - 1..]) {
+                        *i += crate::raw::JOINED_LEN - 1;
+                        ranges.member(&mut members, whole, &whole.to_string())?;
+                    } else {
+                        ranges.dropped(chars, *i)?;
+                    }
+                }
                 c => ranges.member(&mut members, c, &class_escape(c))?,
             }
         }

@@ -6,9 +6,10 @@
 // each byte of an invalid UTF-8 sequence to a character in the last 256 code
 // points of plane 16 (private use, U+10FF00..=U+10FFFF), and everything
 // downstream — the regex translator, replacements, `a`/`i`/`c` text, `y`,
-// file names — turns such a character back into its byte. A script that is
-// valid UTF-8 never contains these code points unless its author wrote them,
-// and then they are read as the byte they stand for.
+// file names — turns such a character back into its byte. A script that
+// really contains one of these code points has it decoded to four such
+// characters, one for each of its UTF-8 bytes, so it can't be mistaken for a
+// single byte; `joined` recognizes the four where a whole character matters.
 
 const BASE: u32 = 0x10_FF00;
 
@@ -17,12 +18,30 @@ const BASE: u32 = 0x10_FF00;
 pub(crate) fn decode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
-        s.push_str(chunk.valid());
-        for &b in chunk.invalid() {
-            s.push(char::from_u32(BASE + u32::from(b)).expect("plane 16 is valid"));
+        for c in chunk.valid().chars() {
+            if raw_byte(c).is_some() {
+                let mut buf = [0u8; 4];
+                s.extend(c.encode_utf8(&mut buf).bytes().map(raw_char));
+            } else {
+                s.push(c);
+            }
         }
+        s.extend(chunk.invalid().iter().copied().map(raw_char));
     }
     s
+}
+
+/// How many mapped bytes [`joined`] reads.
+pub(crate) const JOINED_LEN: usize = 4;
+
+/// The character from U+10FF00 to U+10FFFF that `chars` starts with, as
+/// [`decode`] writes it: one mapped byte for each of its UTF-8 bytes.
+pub(crate) fn joined(chars: &[char]) -> Option<char> {
+    let mut bytes = [0u8; JOINED_LEN];
+    for (byte, &c) in bytes.iter_mut().zip(chars.get(..JOINED_LEN)?) {
+        *byte = raw_byte(c)?;
+    }
+    std::str::from_utf8(&bytes).ok()?.chars().next()
 }
 
 /// The byte a character stands for, if it is one of the mapped bytes.
@@ -122,5 +141,12 @@ mod tests {
         assert_eq!(s.chars().filter(|&c| raw_byte(c).is_some()).count(), 3);
         assert!(s.contains("café"));
         assert_eq!(encode(&s), bytes);
+        // A real character from the range used for the mapping.
+        let s = decode("a\u{10FFFF}\u{10FF00}".as_bytes());
+        let chars: Vec<char> = s.chars().collect();
+        assert_eq!(chars.len(), 9);
+        assert_eq!(joined(&chars[1..]), Some('\u{10FFFF}'));
+        assert_eq!(joined(&chars[2..]), None);
+        assert_eq!(encode(&s), "a\u{10FFFF}\u{10FF00}".as_bytes());
     }
 }

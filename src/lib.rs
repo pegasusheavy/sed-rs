@@ -94,17 +94,25 @@ pub struct Sed {
 impl Sed {
     /// Create a new `Sed` instance from a sed script string.
     ///
-    /// The script is validated (parsed and regex-compiled) eagerly
-    /// against the default options; an error is returned immediately if
-    /// the script is malformed. Errors that depend on a later builder
-    /// change — e.g. a pattern that is only invalid under
-    /// [`extended_regexp`](Self::extended_regexp) — surface at `eval*`
-    /// time, which recompiles with the current options.
+    /// The script is parsed and its regexes compiled at once, and an error
+    /// is returned if it is valid neither with basic nor with extended
+    /// regular expressions. Which of the two applies is only known once
+    /// [`extended_regexp`](Self::extended_regexp) has (or hasn't) been
+    /// called, so a script that is valid in just the other one fails at
+    /// `eval*` time, which recompiles with the current options.
     pub fn new(script: &str) -> Result<Self> {
         // Validate the script eagerly
         let cmds = command::parse(script)?;
         let opts = Options::default();
-        let _ = engine::Engine::new(cmds, &opts)?;
+        if let Err(basic) = engine::Engine::new(cmds.clone(), &opts) {
+            let extended = Options {
+                extended_regexp: true,
+                ..Options::default()
+            };
+            if engine::Engine::new(cmds, &extended).is_err() {
+                return Err(basic);
+            }
+        }
 
         Ok(Self {
             options: opts,
@@ -257,6 +265,12 @@ mod tests {
             .eval("abbb\n")
             .unwrap();
         assert_eq!(output, "X\n");
+        // Valid only as an ERE: the error waits for `eval` without it.
+        let mut sed = Sed::new(r"s/(a)(b)/\2\1/").unwrap();
+        assert!(sed.eval("ab\n").is_err());
+        assert_eq!(sed.extended_regexp(true).eval("ab\n").unwrap(), "ba\n");
+        // Valid as neither.
+        assert!(Sed::new(r"s/(a)/\2/").is_err());
     }
 
     #[test]

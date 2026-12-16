@@ -28,6 +28,11 @@ use crate::raw;
 /// The default wrap width of the `l` command (GNU's `-l` default).
 const DEFAULT_LINE_LENGTH: usize = 70;
 
+/// The memory one compiled regex may take. The regex crate's default of
+/// 10 MiB is too small for large intervals of Unicode classes, such as
+/// `[[:alnum:]]\{1,255\}`.
+const REGEX_SIZE_LIMIT: usize = 256 << 20;
+
 // ---------------------------------------------------------------------------
 // Compiled command representation
 // ---------------------------------------------------------------------------
@@ -80,7 +85,7 @@ enum CompiledCommand {
     ScopeStart,
     ScopeEnd,
     Substitute(CompiledSubstitute),
-    Transliterate(HashMap<char, char>),
+    Transliterate(HashMap<Vec<u8>, Vec<u8>>),
     Print,
     PrintFirstLine,
     PrintLineNumber,
@@ -247,14 +252,17 @@ struct Output<W: Write> {
     inner: W,
     missing_newline: bool,
     delimiter: u8,
+    /// Flush after everything written (`-u`).
+    unbuffered: bool,
 }
 
 impl<W: Write> Output<W> {
-    fn new(inner: W, delimiter: u8) -> Self {
+    fn new(inner: W, delimiter: u8, unbuffered: bool) -> Self {
         Self {
             inner,
             missing_newline: false,
             delimiter,
+            unbuffered,
         }
     }
 
@@ -268,20 +276,23 @@ impl<W: Write> Output<W> {
 
     /// End an unterminated last line with the delimiter.
     fn terminate(&mut self) -> io::Result<()> {
-        self.prepare()
+        self.prepare()?;
+        self.written()
     }
 
     /// Write raw bytes.
     fn raw(&mut self, data: &[u8]) -> io::Result<()> {
         self.prepare()?;
-        self.inner.write_all(data)
+        self.inner.write_all(data)?;
+        self.written()
     }
 
     /// Write a line followed by the record delimiter.
     fn line(&mut self, data: &[u8]) -> io::Result<()> {
         self.prepare()?;
         self.inner.write_all(data)?;
-        self.inner.write_all(&[self.delimiter])
+        self.inner.write_all(&[self.delimiter])?;
+        self.written()
     }
 
     /// Write (part of) the pattern space: terminated only if the input line
@@ -290,11 +301,20 @@ impl<W: Write> Output<W> {
         self.prepare()?;
         self.inner.write_all(data)?;
         if chomped {
-            self.inner.write_all(&[self.delimiter])
+            self.inner.write_all(&[self.delimiter])?;
         } else {
             self.missing_newline = true;
-            Ok(())
         }
+        self.written()
+    }
+
+    /// With `-u`, pass on what was written at once: the script may wait for
+    /// more input (`n`, `N`) before its cycle ends.
+    fn written(&mut self) -> io::Result<()> {
+        if self.unbuffered {
+            self.inner.flush()?;
+        }
+        Ok(())
     }
 
     /// Write `i`/`c` text: its trailing newline becomes the record
@@ -320,6 +340,20 @@ fn strerror(e: &io::Error) -> String {
         Some(i) => s[..i].to_string(),
         None => s,
     }
+}
+
+/// Check that every `\N` of a replacement is a group of `re`.
+fn check_references(replacement: &[ReplacePart], re: &Regex) -> Result<()> {
+    for part in replacement {
+        if let ReplacePart::Group(n) = part {
+            if *n >= re.captures_len() {
+                return Err(Error::Parse(format!(
+                    "invalid reference \\{n} on `s' command's RHS"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The fatal error for a file of `r` or `R` that opened but can't be read.
@@ -383,7 +417,7 @@ impl Engine {
                     (Box::new(io::BufWriter::new(file)), false)
                 }
             };
-            wfiles.push(Output::new(writer, self.delimiter()));
+            wfiles.push(Output::new(writer, self.delimiter(), self.unbuffered));
             wfile_is_stdout.push(is_stdout);
         }
         Ok(RunCtx {
@@ -412,7 +446,7 @@ impl Engine {
 
     /// [`run`](Self::run), writing to `writer` instead of standard output.
     pub(crate) fn run_to<W: Write>(&self, files: &[PathBuf], writer: W) -> Result<i32> {
-        let mut out = Output::new(writer, self.delimiter());
+        let mut out = Output::new(writer, self.delimiter(), self.unbuffered);
         let mut ctx = self.open_run(true)?;
 
         let sources: Vec<Source> = if files.is_empty() {
@@ -507,7 +541,11 @@ impl Engine {
                 self.delimiter(),
             );
             {
-                let mut out = Output::new(io::BufWriter::new(temp.as_file()), self.delimiter());
+                let mut out = Output::new(
+                    io::BufWriter::new(temp.as_file()),
+                    self.delimiter(),
+                    self.unbuffered,
+                );
                 quit = self.process_input(&mut input, &mut out, &mut ctx)?;
                 out.flush()?;
             }
@@ -563,7 +601,7 @@ impl Engine {
             )],
             self.delimiter(),
         );
-        let mut out = Output::new(writer, self.delimiter());
+        let mut out = Output::new(writer, self.delimiter(), self.unbuffered);
         self.process_input(&mut input, &mut out, &mut ctx)?;
         out.flush()?;
         Self::close_run(&mut ctx)?;
@@ -633,9 +671,6 @@ impl Engine {
                         break;
                     }
                 }
-            }
-            if self.unbuffered {
-                out.flush()?;
             }
         }
 
@@ -729,6 +764,11 @@ impl Engine {
         match command {
             CompiledCommand::Substitute(sub) => {
                 let regex = self.regex(sub.pattern, state)?;
+                // An empty regex is only known now; as in GNU sed, a missing
+                // group is an error once it matches.
+                if sub.pattern.is_none() && regex.re.is_match(&state.pattern_space) {
+                    check_references(&sub.replacement, &regex.re)?;
+                }
                 if let Some(result) = apply_substitution(
                     &regex.re,
                     regex.char_steps,
@@ -1003,9 +1043,6 @@ impl Engine {
             written?;
         } else {
             w.pattern(data, chomped)?;
-            if self.unbuffered {
-                w.flush()?;
-            }
         }
         Ok(())
     }
@@ -1728,17 +1765,15 @@ fn apply_sed_replacement(captures: &Captures, parts: &[ReplacePart], output: &mu
 
 /// `y`: map each character through `map`. A byte that isn't valid UTF-8
 /// is mapped if the script named it as a raw byte, else passed through.
-fn transliterate(text: &[u8], map: &HashMap<char, char>) -> Vec<u8> {
+fn transliterate(text: &[u8], map: &HashMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
+    let mut push = |c: &[u8]| out.extend_from_slice(map.get(c).map_or(c, Vec::as_slice));
     for chunk in text.utf8_chunks() {
         for c in chunk.valid().chars() {
-            raw::push_char(&mut out, map.get(&c).copied().unwrap_or(c));
+            push(c.encode_utf8(&mut [0u8; 4]).as_bytes());
         }
-        for &b in chunk.invalid() {
-            match map.get(&raw::raw_char(b)) {
-                Some(&t) => raw::push_char(&mut out, t),
-                None => out.push(b),
-            }
+        for b in chunk.invalid() {
+            push(std::slice::from_ref(b));
         }
     }
     out
@@ -1904,6 +1939,7 @@ impl Compiler {
             // newlines that `N` and `G` put into it, except in multi-line
             // (`M`) mode, where each line is matched on its own (GNU).
             .dot_matches_new_line(!multiline)
+            .size_limit(REGEX_SIZE_LIMIT)
             .build()?;
         self.regexes.push(SedRegex {
             re,
@@ -1981,16 +2017,7 @@ impl Compiler {
                     self.compile_regex(&sub.pattern, sub.case_insensitive, sub.multiline)?;
                 let replacement = compile_replacement(&sub.replacement)?;
                 if let Some(index) = pattern {
-                    let groups = self.regexes[index].re.captures_len();
-                    for part in &replacement {
-                        if let ReplacePart::Group(n) = part {
-                            if *n >= groups {
-                                return Err(Error::Parse(format!(
-                                    "invalid reference \\{n} on `s' command's RHS"
-                                )));
-                            }
-                        }
-                    }
+                    check_references(&replacement, &self.regexes[index].re)?;
                 }
                 let write_file = sub.write_file.map(|w| self.wfile(w)).transpose()?;
                 CompiledCommand::Substitute(CompiledSubstitute {
@@ -3641,12 +3668,107 @@ mod tests {
     #[test]
     fn raw_script_bytes_are_kept() {
         // A Latin-1 script: the 0xE9 byte matches and produces itself.
-        let script = crate::raw::decode(b"s/\xe9/\xe8/");
-        assert_eq!(run_bytes(&script, b"caf\xe9\n"), b"caf\xe8\n");
-        let script = crate::raw::decode(b"y/\xe9/e/");
-        assert_eq!(run_bytes(&script, b"caf\xe9\n"), b"cafe\n");
-        let script = crate::raw::decode(b"a \xff");
-        assert_eq!(run_bytes(&script, b"x\n"), b"x\n\xff\n");
+        let run = |script: &[u8], input: &[u8]| {
+            let commands = command::parse_chunks(&raw::decode(script), &[]).unwrap();
+            let engine = Engine::new(commands, &Options::default()).unwrap();
+            let mut output = Vec::new();
+            engine.process_stream(input, &mut output).unwrap();
+            output
+        };
+        assert_eq!(run(b"s/\xe9/\xe8/", b"caf\xe9\n"), b"caf\xe8\n");
+        assert_eq!(run(b"y/\xe9/e/", b"caf\xe9\n"), b"cafe\n");
+        assert_eq!(run(b"a \xff", b"x\n"), b"x\n\xff\n");
+    }
+
+    #[test]
+    fn characters_in_the_raw_byte_range_stay_characters() {
+        // U+10FFFF stands for byte 0xFF inside the parser (see raw.rs).
+        let c = '\u{10FFFF}';
+        for (script, expected) in [
+            (format!("s/a/{c}/"), format!("{c}{c}\n")),
+            (format!("s/{c}/X/"), "aX\n".into()),
+            (format!("s/\\{c}/X/"), "aX\n".into()),
+            (format!("s/a{c}*/X/"), "X\n".into()),
+            (format!("s/[{c}]/X/"), "aX\n".into()),
+            (format!("s/[[.{c}.]]/X/"), "aX\n".into()),
+            (format!("s/[^{c}]/X/g"), format!("X{c}\n")),
+            (r"s/\xf4\x8f\xbf\xbf/X/".into(), "aX\n".into()),
+            (format!("y/a{c}/{c}b/"), format!("{c}b\n")),
+            (format!("a {c}"), format!("a{c}\n{c}\n")),
+        ] {
+            assert_eq!(run_sed(&script, &format!("a{c}\n")), expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn y_joins_escaped_utf8_bytes() {
+        // GNU sed 4.9.
+        assert_eq!(run_sed(r"y/e/\xc3\xa9/", "e\n"), "é\n");
+        assert_eq!(run_sed(r"y/\xc3\xa9/e/", "é\n"), "e\n");
+        script_err(r"y/\xc3\xa9/ex/");
+        script_err(r"y/ab/\xc3\xa9/");
+    }
+
+    #[test]
+    fn large_intervals_of_classes_compile() {
+        for class in ["[[:alnum:]]", "[[:print:]]", "[[:alpha:]]", r"\w"] {
+            assert_eq!(
+                run_sed(&format!(r"s/{class}\{{1,255\}}/X/"), "abc\n"),
+                "X\n"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_regex_checks_group_references() {
+        // GNU sed 4.9: an error once the reused regex matches.
+        assert!(crate::eval(r"/a/s//[\1]/", "ab\n").is_err());
+        assert!(crate::eval(r"/\(a\)/s//[\2]/", "ab\n").is_err());
+        assert_eq!(run_sed(r"/\(a\)/s//[\1]/", "ab\n"), "[a]b\n");
+        assert_eq!(run_sed(r"s/z//;s//\1/", "ab\n"), "ab\n");
+    }
+
+    #[test]
+    fn unbuffered_output_is_flushed_before_the_next_read() {
+        // What the writer had received, flushed, at each read.
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        #[derive(Clone, Default)]
+        struct Shared(Rc<RefCell<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Lines(Vec<&'static [u8]>, Shared, Rc<RefCell<Vec<usize>>>);
+        impl Read for Lines {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.2.borrow_mut().push(self.1.0.borrow().len());
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let line = self.0.remove(0);
+                buf[..line.len()].copy_from_slice(line);
+                Ok(line.len())
+            }
+        }
+        let options = Options {
+            unbuffered: true,
+            quiet: true,
+            ..Options::default()
+        };
+        let engine = engine_with(":a;p;n;ba", options).unwrap();
+        let (shared, seen) = (Shared::default(), Rc::default());
+        let input = Lines(vec![b"a\n", b"b\n"], shared.clone(), Rc::clone(&seen));
+        let mut out = io::BufWriter::new(shared);
+        engine
+            .process_stream(io::BufReader::new(input), &mut out)
+            .unwrap();
+        assert_eq!(seen.borrow()[..3], [0, 2, 4]);
     }
 
     #[test]

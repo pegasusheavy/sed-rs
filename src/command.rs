@@ -70,9 +70,11 @@ pub struct SubstituteCmd {
 pub enum Command {
     // -- Substitution & Transliteration --
     Substitute(SubstituteCmd),
+    /// `y`: each character of `from`, as its bytes, becomes the one at the
+    /// same place in `to`.
     Transliterate {
-        from: Vec<char>,
-        to: Vec<char>,
+        from: Vec<Vec<u8>>,
+        to: Vec<Vec<u8>>,
     },
 
     // -- Output --
@@ -145,7 +147,7 @@ pub struct SedCommand {
 // ---------------------------------------------------------------------------
 
 pub fn parse(script: &str) -> Result<Vec<SedCommand>> {
-    parse_chunks(script, &[])
+    parse_chunks(&crate::raw::decode(script.as_bytes()), &[])
 }
 
 /// Parse a script joined from several pieces (`-e` expressions, the
@@ -193,6 +195,19 @@ fn is_newer_version(version: &str) -> bool {
         return len_a > len_b;
     }
     a[at..] > b[at..]
+}
+
+/// Split script text into characters, each as its bytes. Neighbouring bytes
+/// that make up a UTF-8 character (`\xc3\xa9`) count as one, and a byte that
+/// belongs to none is a character of its own, as in GNU sed.
+fn characters(text: &str) -> Vec<Vec<u8>> {
+    let bytes = crate::raw::encode(text);
+    let mut out = Vec::new();
+    for chunk in bytes.utf8_chunks() {
+        out.extend(chunk.valid().chars().map(|c| c.to_string().into_bytes()));
+        out.extend(chunk.invalid().iter().map(|&b| vec![b]));
+    }
+    out
 }
 
 struct Parser {
@@ -699,12 +714,12 @@ impl Parser {
     /// `\<delim>` the delimiter, `\n` a newline, and the other GNU character
     /// escapes (`\t`, `\xHH`, ...) are decoded; any other escaped character
     /// stands for itself.
-    fn parse_transliterate_side(&mut self, delim: char) -> Result<Vec<char>> {
-        let mut s = Vec::new();
+    fn parse_transliterate_side(&mut self, delim: char) -> Result<Vec<Vec<u8>>> {
+        let mut s = String::new();
         loop {
             match self.advance() {
                 None | Some('\n') => return err("unterminated `y' command"),
-                Some(c) if c == delim => return Ok(s),
+                Some(c) if c == delim => return Ok(characters(&s)),
                 Some('\\') if self.at_piece_end() => return err("unterminated `y' command"),
                 Some('\\') => match self.advance() {
                     None => return err("unterminated `y' command"),
@@ -1268,8 +1283,8 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         match &cmds[0].command {
             Command::Transliterate { from, to } => {
-                assert_eq!(from, &['a', 'b', 'c']);
-                assert_eq!(to, &['x', 'y', 'z']);
+                assert_eq!(from, &[b"a", b"b", b"c"]);
+                assert_eq!(to, &[b"x", b"y", b"z"]);
             }
             other => panic!("expected Transliterate, got {other:?}"),
         }
@@ -1283,8 +1298,8 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         match &cmds[0].command {
             Command::Transliterate { from, to } => {
-                assert_eq!(from, &['[']);
-                assert_eq!(to, &['x']);
+                assert_eq!(from, &[b"["]);
+                assert_eq!(to, &[b"x"]);
             }
             other => panic!("expected Transliterate, got {other:?}"),
         }
@@ -1553,8 +1568,8 @@ mod tests {
     fn transliterate_decodes_escapes() {
         match &parse(r"y/\/\n\\\t/ab\x63d/").unwrap()[0].command {
             Command::Transliterate { from, to } => {
-                assert_eq!(from, &['/', '\n', '\\', '\t']);
-                assert_eq!(to, &['a', 'b', 'c', 'd']);
+                assert_eq!(from, &[b"/", b"\n", b"\\", b"\t"]);
+                assert_eq!(to, &[b"a", b"b", b"c", b"d"]);
             }
             other => panic!("expected Transliterate, got {other:?}"),
         }
