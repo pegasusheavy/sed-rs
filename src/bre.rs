@@ -200,6 +200,9 @@ fn expand_char_escapes(pattern: &str, posix: bool) -> Result<String, String> {
     Ok(crate::raw::decode(&crate::raw::encode(&decoded.out)))
 }
 
+/// A class with no characters: it never matches.
+const NOTHING: &str = "[^\\x00-\\x{10FFFF}]";
+
 /// Push `c` as a literal, escaping it if the regex crate would read it as
 /// syntax.
 fn push_literal(out: &mut String, c: char) {
@@ -320,6 +323,7 @@ pub(crate) fn translate_pattern_mode(
         multiline,
         null_data,
         posix: false,
+        match_nul: false,
     };
     translate_pattern_full(pattern, syntax).map(|t| t.regex)
 }
@@ -336,6 +340,9 @@ pub(crate) struct Syntax {
     /// `--posix`: a backslash in a bracket expression is always itself, so
     /// `[\n]` is a backslash or an `n`.
     pub posix: bool,
+    /// With `multiline` and `null_data`: let `.`, `\x00` and a bracket
+    /// expression that lists it match a NUL. See [`Translated::for_address`].
+    pub match_nul: bool,
 }
 
 /// A translated pattern.
@@ -352,6 +359,12 @@ pub(crate) struct Translated {
     /// character steps, unless repeated `{0}` (glibc drops those). `I`
     /// forces them too; the caller adds that.
     pub char_steps: bool,
+    /// The regex that says whether an address matches, if it is another
+    /// one. With -z and `M`, GNU searches a record at a time for an `s`, but
+    /// for an address, which needs no positions, it first tries the whole
+    /// pattern space, where a NUL is a character like any other. It can't do
+    /// that for the patterns of `char_steps`.
+    pub for_address: Option<String>,
     /// How many groups the pattern has. The regex crate's own count leaves
     /// out those repeated `{0}` times.
     pub groups: usize,
@@ -364,7 +377,12 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
         multiline,
         null_data,
         posix,
+        match_nul,
     } = syntax;
+    // With -z and `M`, GNU searches each NUL-terminated record of the pattern
+    // space on its own: nothing matches a NUL, and the buffer anchors are
+    // those of the record. (`match_nul` is for addresses.)
+    let by_record = multiline && null_data;
     const BAD_REPEAT: &str = "Invalid preceding regular expression";
     let chars: Vec<char> = expand_char_escapes(pattern, posix)?.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 8);
@@ -447,6 +465,14 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                             next_piece = Piece::Quantified;
                         }
                     }
+                    'W' | 'S' if by_record => {
+                        out.push_str(if next == 'W' {
+                            "[^\\w\\x00]"
+                        } else {
+                            "[^\\s\\x00]"
+                        });
+                        char_steps = true;
+                    }
                     'w' | 'W' | 's' | 'S' | 'b' | 'B' | 'n' | 't' | 'r' | 'f' | 'v' | 'a' => {
                         out.push('\\');
                         out.push(next);
@@ -468,11 +494,11 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                         next_piece = Piece::None;
                     }
                     '`' => {
-                        out.push_str("\\A");
+                        out.push_str(if by_record { "^" } else { "\\A" });
                         next_piece = Piece::None;
                     }
                     '\'' => {
-                        out.push_str("\\z");
+                        out.push_str(if by_record { "$" } else { "\\z" });
                         next_piece = Piece::None;
                     }
                     // Backreferences: pass through so the regex crate
@@ -481,6 +507,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                         out.push('\\');
                         out.push(next);
                     }
+                    '\0' if by_record && !match_nul => out.push_str(NOTHING),
                     // Any other escaped character stands for itself.
                     other => match crate::raw::joined(&chars[i - 1..]) {
                         Some(whole) => {
@@ -595,10 +622,14 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                 }
                 None => return Err(interval_error(&chars, i + 1, false)),
             },
+            '\0' if by_record && !match_nul => {
+                out.push_str(NOTHING);
+                i += 1;
+            }
             // -z with M: `.` matches neither line separator (NUL, and the
             // newline GNU still excludes).
-            '.' if multiline && null_data => {
-                out.push_str("[^\\n\\x00]");
+            '.' if by_record => {
+                out.push_str(if match_nul { "[^\\n]" } else { "[^\\n\\x00]" });
                 i += 1;
             }
             '^' | '$' if extended => {
@@ -627,8 +658,20 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
         piece = next_piece;
         at_subexpr_start = false;
     }
+    let mut for_address = None;
+    if by_record && !match_nul && !char_steps {
+        let syntax = Syntax {
+            match_nul: true,
+            ..syntax
+        };
+        let whole = translate_pattern_full(pattern, syntax)?.regex;
+        if whole != out {
+            for_address = Some(whole);
+        }
+    }
     Ok(Translated {
         regex: out,
+        for_address,
         char_steps,
         groups: group_count,
     })
@@ -841,7 +884,9 @@ fn translate_bracket(
         }
     } else if members.is_empty() {
         // Every member was dropped: matches nothing.
-        out.push_str("[^\\x00-\\x{10FFFF}]");
+        out.push_str(NOTHING);
+    } else if syntax.multiline && syntax.null_data && !syntax.match_nul {
+        out.push_str(&format!("[{members}&&[^\\x00]]"));
     } else {
         out.push_str(&format!("[{members}]"));
     }

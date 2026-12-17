@@ -424,9 +424,9 @@ impl Parser {
                 self.expect_command_end()?;
                 cmd
             }
-            'a' => Command::Append(self.parse_text_arg()?),
-            'i' => Command::Insert(self.parse_text_arg()?),
-            'c' => Command::Change(self.parse_text_arg()?),
+            'a' => Command::Append(self.parse_text_arg('a')?),
+            'i' => Command::Insert(self.parse_text_arg('i')?),
+            'c' => Command::Change(self.parse_text_arg('c')?),
             'r' => Command::ReadFile(self.parse_filename_arg()?),
             'w' => Command::WriteFile(self.parse_filename_arg()?),
             'W' => Command::WriteFirstLine(self.parse_filename_arg()?),
@@ -438,7 +438,7 @@ impl Parser {
                     // Read like the text of `a`: `\n` is a newline, and a
                     // backslash continues the command on the next line.
                     Some(_) => {
-                        let mut text = self.parse_text_arg()?;
+                        let mut text = self.parse_text_arg('e')?;
                         if text.ends_with('\n') {
                             text.pop();
                         }
@@ -996,7 +996,7 @@ impl Parser {
     /// also decodes `\t`, `\n` and the other character escapes there).
     /// The text ends at an unescaped newline. Unless it is empty (`$a\` at
     /// the end of a script), it is returned with a trailing newline.
-    fn parse_text_arg(&mut self) -> Result<String> {
+    fn parse_text_arg(&mut self, command: char) -> Result<String> {
         self.skip_spaces();
         let mut starts_inline = false;
         match self.peek() {
@@ -1063,6 +1063,9 @@ impl Parser {
                         // before another `-e` it is control-newline.
                         text.push_str(if self.peek().is_none() { "\\c" } else { "J" });
                     }
+                    // GNU: a `\c` that ends the text is nothing, except for
+                    // `a`, where it takes the newline (control-newline).
+                    Some('c') if command != 'a' && self.pos == end => {}
                     Some(c) => {
                         let ch = decode_char_escape(&self.chars, &mut self.pos, c)?;
                         text.push(ch);

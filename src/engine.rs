@@ -161,6 +161,9 @@ enum Flow {
 /// A compiled regex.
 struct SedRegex {
     re: Regex,
+    /// What an address matches with instead: see
+    /// `bre::Translated::for_address`.
+    for_address: Option<Regex>,
     /// A match can't start inside a UTF-8 character (GNU, for some
     /// patterns): see `bre::Translated::char_steps`.
     char_steps: bool,
@@ -191,6 +194,13 @@ impl SedRegex {
     }
 
     fn is_match(&self, text: &[u8]) -> bool {
+        if self
+            .for_address
+            .as_ref()
+            .is_some_and(|re| re.is_match(text))
+        {
+            return true;
+        }
         match self.re.find(text) {
             Some(m) if self.char_steps && inside_utf8_char(text, m.start()) => {
                 self.start_by_chars(text, 0).is_some()
@@ -2408,6 +2418,7 @@ impl Compiler {
             multiline,
             null_data: self.null_data,
             posix: self.posix,
+            match_nul: false,
         };
         let translated = translate_pattern_full(pattern, syntax).map_err(Error::Parse)?;
         let flags = RegexFlags {
@@ -2415,14 +2426,14 @@ impl Compiler {
             multiline,
             null_data: self.null_data,
         };
-        let mut builder = flags.builder(&translated.regex);
-        let re = if self.sandbox || self.check_only {
-            self.build_within_budget(&mut builder)?
-        } else {
-            builder.size_limit(REGEX_SIZE_LIMIT).build()?
+        let re = self.build_regex(flags, &translated.regex)?;
+        let for_address = match &translated.for_address {
+            Some(regex) => Some(self.build_regex(flags, regex)?),
+            None => None,
         };
         self.regexes.push(SedRegex {
             re,
+            for_address,
             char_steps: translated.char_steps || case_insensitive,
             flags,
             by_chars: OnceLock::new(),
@@ -2430,6 +2441,15 @@ impl Compiler {
             from_address: false,
         });
         Ok(Some(self.regexes.len() - 1))
+    }
+
+    fn build_regex(&mut self, flags: RegexFlags, regex: &str) -> Result<Regex> {
+        let mut builder = flags.builder(regex);
+        if self.sandbox || self.check_only {
+            self.build_within_budget(&mut builder)
+        } else {
+            Ok(builder.size_limit(REGEX_SIZE_LIMIT).build()?)
+        }
     }
 
     /// Build a regex of a sandboxed (or only checked) script and take its size off the budget.
@@ -4407,6 +4427,44 @@ mod tests {
             b"\xc3\xa9[ \xa9]\xc3\xa9b[c\xa9]\n"
         );
         assert_eq!(run_sed_bytes(r"/\xa9c$/I!d", input), input);
+    }
+
+    #[test]
+    fn multiline_null_data_searches_each_record() {
+        // GNU sed 4.9.
+        let opts = Options {
+            null_data: true,
+            ..Options::default()
+        };
+        for (script, input, expected) in [
+            (r"N;s/\S\+/<&>/gM", "a\0b c\0", "<a>\0<b> <c>\0"),
+            (r"N;s/\W/X/M", "a\0b\0", "a\0b\0"),
+            (r"N;s/\x00/X/M", "a\0b\0", "a\0b\0"),
+            (r"N;s/[[:cntrl:]a]\+/X/M", "a\0b\0", "X\0b\0"),
+            (r"N;s/\`/X/gM", "a\0b\0", "Xa\0Xb\0"),
+            (r"N;s/\'/X/M", "a\0b\0", "aX\0b\0"),
+            // An address sees the whole pattern space.
+            (r"N;/a\x00b/Md", "a\0b\0", ""),
+            (r"N;/a.b/Md", "a\0b\0", ""),
+            (r"N;/a.b/Ms//X/", "a\0b\0", "a\0b\0"),
+            (r"N;/a\Wb/Md", "a\0b\0", "a\0b\0"),
+            // Without `M` a NUL is an ordinary character.
+            (r"N;s/\W/X/", "a\0b\0", "aXb\0"),
+        ] {
+            let engine = Engine::new(command::parse(script).unwrap(), &opts).unwrap();
+            let mut out = Vec::new();
+            engine.process_stream(input.as_bytes(), &mut out).unwrap();
+            assert_eq!(out, expected.as_bytes(), "{script}");
+        }
+    }
+
+    #[test]
+    fn control_escape_at_the_end_of_text() {
+        // GNU sed 4.9: the `\c` is dropped, except for `a`.
+        assert_eq!(run_sed("i\\foo\\c", "x\n"), "foo\nx\n");
+        assert_eq!(run_sed("i\\\nfoo\\c\np", "x\n"), "foo\nx\nx\n");
+        assert_eq!(run_sed("c\\foo\\c", "x\ny\n"), "foo\nfoo\n");
+        assert_eq!(run_sed("a foo\\c\n", "x\ny\n"), "x\nfooJy\nfooJ");
     }
 
     #[test]
