@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use regex::bytes::{Captures, Regex, RegexBuilder};
 
@@ -163,6 +164,9 @@ struct SedRegex {
     /// A match can't start inside a UTF-8 character (GNU, for some
     /// patterns): see `bre::Translated::char_steps`.
     char_steps: bool,
+    flags: RegexFlags,
+    /// Built when first needed: see `start_by_chars`.
+    by_chars: OnceLock<Regex>,
     /// How many groups the sed pattern has.
     groups: usize,
     /// It belongs to an address, not to an `s`.
@@ -170,37 +174,78 @@ struct SedRegex {
 }
 
 impl SedRegex {
-    /// Whether GNU sed wouldn't look for a match at `start`, because it is
-    /// inside a UTF-8 character. (A match may still end inside one: `\xc3`
-    /// is the first byte of `é`.)
-    fn skips(&self, text: &[u8], start: usize) -> bool {
-        self.char_steps && inside_utf8_char(text, start)
-    }
-
     /// The first match starting at `from` or later.
-    fn captures_at<'t>(&self, text: &'t [u8], mut from: usize) -> Option<Captures<'t>> {
-        loop {
+    fn captures_at<'t>(&self, text: &'t [u8], from: usize) -> Option<Captures<'t>> {
+        if !self.char_steps {
+            return self.re.captures_at(text, from);
+        }
+        let from = next_char_start(text, from);
+        if self.by_chars.get().is_none() {
             let captures = self.re.captures_at(text, from)?;
-            let start = captures.get(0)?.start();
-            if !self.skips(text, start) {
+            if !inside_utf8_char(text, captures.get(0)?.start()) {
                 return Some(captures);
             }
-            from = start + 1;
         }
+        let start = self.start_by_chars(text, from)?;
+        self.re.captures_at(text, start)
     }
 
     fn is_match(&self, text: &[u8]) -> bool {
-        if !self.char_steps || text.is_ascii() {
-            return self.re.is_match(text);
-        }
-        let mut from = 0;
-        while let Some(m) = self.re.find_at(text, from) {
-            if !self.skips(text, m.start()) {
-                return true;
+        match self.re.find(text) {
+            Some(m) if self.char_steps && inside_utf8_char(text, m.start()) => {
+                self.start_by_chars(text, 0).is_some()
             }
-            from = m.start() + 1;
+            found => found.is_some(),
         }
-        false
+    }
+
+    /// Where the first match that doesn't start inside a UTF-8 character
+    /// starts, from the character boundary `from` on.
+    ///
+    /// Skipping the other matches one by one could take quadratic time. This
+    /// regex steps over whole characters to reach a match. It prefers a
+    /// character to its single bytes, so it only finds a match inside one if
+    /// there is no other.
+    fn start_by_chars(&self, text: &[u8], from: usize) -> Option<usize> {
+        let regex = self.by_chars.get_or_init(|| {
+            self.flags
+                .builder(&format!(
+                    r"(?:[\x00-\x{{10FFFF}}]|(?-u:[\x80-\xFF]))*?({})",
+                    self.re.as_str()
+                ))
+                // The regex alone was within the limits.
+                .size_limit(usize::MAX)
+                .nest_limit(1000)
+                .build()
+                .expect("a valid regex stays valid in a group")
+        });
+        let start = regex.captures_at(text, from)?.get(1)?.start();
+        (!inside_utf8_char(text, start)).then_some(start)
+    }
+}
+
+/// The flags a regex is compiled with.
+#[derive(Clone, Copy)]
+struct RegexFlags {
+    case_insensitive: bool,
+    multiline: bool,
+    null_data: bool,
+}
+
+impl RegexFlags {
+    fn builder(self, regex: &str) -> RegexBuilder {
+        let mut builder = RegexBuilder::new(regex);
+        builder
+            .case_insensitive(self.case_insensitive)
+            // With -z, GNU's `M` anchors `^`/`$` at NULs, not newlines (and
+            // `.` and `[^...]` stop at both: see translate_pattern_mode).
+            .multi_line(self.multiline)
+            .line_terminator(if self.null_data { b'\0' } else { b'\n' })
+            // In sed the pattern space is one string: `.` matches the
+            // newlines that `N` and `G` put into it, except in multi-line
+            // (`M`) mode, where each line is matched on its own (GNU).
+            .dot_matches_new_line(!self.multiline);
+        builder
     }
 }
 
@@ -432,9 +477,21 @@ fn read_error(path: &Path, e: &io::Error) -> Error {
 
 impl Engine {
     pub fn new(parsed: Vec<SedCommand>, options: &Options) -> Result<Self> {
+        Self::compile(parsed, options, false)
+    }
+
+    /// Check a script for errors. It may yet turn out to be one to sandbox,
+    /// so this takes no more memory than a sandboxed script may, and leaves
+    /// regexes that need more to [`new`](Self::new).
+    pub(crate) fn check(parsed: Vec<SedCommand>, options: &Options) -> Result<()> {
+        Self::compile(parsed, options, true).map(|_| ())
+    }
+
+    fn compile(parsed: Vec<SedCommand>, options: &Options, check_only: bool) -> Result<Self> {
         let mut compiler = Compiler {
             extended: options.extended_regexp,
             sandbox: options.sandbox,
+            check_only,
             sandbox_regex_budget: SANDBOX_TOTAL_REGEX_SIZE,
             null_data: options.null_data,
             posix: options.posix,
@@ -1996,6 +2053,14 @@ fn inside_utf8_char(text: &[u8], pos: usize) -> bool {
     false
 }
 
+/// The first position from `pos` on that isn't inside a UTF-8 character.
+fn next_char_start(text: &[u8], mut pos: usize) -> usize {
+    while inside_utf8_char(text, pos) {
+        pos += 1;
+    }
+    pos
+}
+
 /// Apply a sed-style substitution. Returns the new pattern space, or
 /// `None` if nothing was replaced.
 fn apply_substitution(
@@ -2226,6 +2291,8 @@ type Unresolved = (CompiledSedCommand, Option<String>);
 struct Compiler {
     extended: bool,
     sandbox: bool,
+    /// The result is thrown away: see `Engine::check`.
+    check_only: bool,
     /// What is left of `SANDBOX_TOTAL_REGEX_SIZE`.
     sandbox_regex_budget: usize,
     null_data: bool,
@@ -2343,18 +2410,13 @@ impl Compiler {
             posix: self.posix,
         };
         let translated = translate_pattern_full(pattern, syntax).map_err(Error::Parse)?;
-        let mut builder = RegexBuilder::new(&translated.regex);
-        builder
-            .case_insensitive(case_insensitive)
-            // With -z, GNU's `M` anchors `^`/`$` at NULs, not newlines (and
-            // `.` and `[^...]` stop at both: see translate_pattern_mode).
-            .multi_line(multiline)
-            .line_terminator(if self.null_data { b'\0' } else { b'\n' })
-            // In sed the pattern space is one string: `.` matches the
-            // newlines that `N` and `G` put into it, except in multi-line
-            // (`M`) mode, where each line is matched on its own (GNU).
-            .dot_matches_new_line(!multiline);
-        let re = if self.sandbox {
+        let flags = RegexFlags {
+            case_insensitive,
+            multiline,
+            null_data: self.null_data,
+        };
+        let mut builder = flags.builder(&translated.regex);
+        let re = if self.sandbox || self.check_only {
             self.build_within_budget(&mut builder)?
         } else {
             builder.size_limit(REGEX_SIZE_LIMIT).build()?
@@ -2362,13 +2424,15 @@ impl Compiler {
         self.regexes.push(SedRegex {
             re,
             char_steps: translated.char_steps || case_insensitive,
+            flags,
+            by_chars: OnceLock::new(),
             groups: translated.groups,
             from_address: false,
         });
         Ok(Some(self.regexes.len() - 1))
     }
 
-    /// Build a regex of a sandboxed script and take its size off the budget.
+    /// Build a regex of a sandboxed (or only checked) script and take its size off the budget.
     /// The regex crate doesn't tell the size, so this finds the smallest of
     /// a few limits that the regex fits in.
     fn build_within_budget(&mut self, builder: &mut RegexBuilder) -> Result<Regex> {
@@ -2378,6 +2442,12 @@ impl Compiler {
             match builder.size_limit(limit).build() {
                 Err(regex::Error::CompiledTooBig(_)) if limit < most => {
                     limit = most.min(limit * 4);
+                }
+                // Go on checking the rest of the script, without compiling
+                // any more of it.
+                Err(regex::Error::CompiledTooBig(_)) if self.check_only => {
+                    self.sandbox_regex_budget = 0;
+                    return Ok(Regex::new("")?);
                 }
                 Err(regex::Error::CompiledTooBig(_)) => {
                     return Err(Error::Parse(
@@ -4311,6 +4381,32 @@ mod tests {
         );
         assert_eq!(run_sed_bytes(r"s/\xc3/-/I", "é\n".as_bytes()), b"-\xa9\n");
         assert_eq!(run_sed("s/[[=a=]1]\\?/-/g", "é ãc\n"), "-é- -ã-c-\n");
+    }
+
+    #[test]
+    fn raw_bytes_in_character_steps_take_linear_time() {
+        // Minutes if each match inside a character were skipped by itself.
+        let text = format!("{}\n", "é".repeat(50_000));
+        for script in [
+            r"s/\xa9\w*$/Z/I",
+            r"s/\xa9\w*/Z/Ig",
+            r"/\xa9\s*[[:alpha:]]*$/Id",
+        ] {
+            assert_eq!(run_sed(script, &text), text, "{script}");
+        }
+        let text = format!("{}\n", "éb".repeat(20_000));
+        assert_eq!(run_sed(r"s/\xa9.*\|b/-/Ig", &text), text.replace('b', "-"));
+    }
+
+    #[test]
+    fn character_steps_find_matches_after_split_ones() {
+        // GNU sed 4.9 in a UTF-8 locale.
+        let input = b"\xc3\xa9\xa9 \xc3\xa9b\xa9c\n";
+        assert_eq!(
+            run_sed_bytes(r"s/\(\xa9\)\(.\)/[\2\1]/Ig", input),
+            b"\xc3\xa9[ \xa9]\xc3\xa9b[c\xa9]\n"
+        );
+        assert_eq!(run_sed_bytes(r"/\xa9c$/I!d", input), input);
     }
 
     #[test]

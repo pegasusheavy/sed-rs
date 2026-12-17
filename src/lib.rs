@@ -99,17 +99,19 @@ impl Sed {
     /// regular expressions. Which of the two applies is only known once
     /// [`extended_regexp`](Self::extended_regexp) has (or hasn't) been
     /// called, so a script that is valid in just the other one fails at
-    /// `eval*` time, which recompiles with the current options.
+    /// `eval*` time, which recompiles with the current options. So does one
+    /// whose regexes are too big, as the limit depends on
+    /// [`sandbox`](Self::sandbox).
     pub fn new(script: &str) -> Result<Self> {
         // Validate the script eagerly
         let cmds = command::parse(script)?;
         let opts = Options::default();
-        if let Err(basic) = engine::Engine::new(cmds.clone(), &opts) {
+        if let Err(basic) = engine::Engine::check(cmds.clone(), &opts) {
             let extended = Options {
                 extended_regexp: true,
                 ..Options::default()
             };
-            if engine::Engine::new(cmds, &extended).is_err() {
+            if engine::Engine::check(cmds, &extended).is_err() {
                 return Err(basic);
             }
         }
@@ -226,6 +228,22 @@ mod tests {
     #[test]
     fn eval_global() {
         assert_eq!(eval("s/o/0/g", "foo\n").unwrap(), "f00\n");
+    }
+
+    #[test]
+    fn new_takes_no_more_memory_than_a_sandbox() {
+        // 256 MiB for each line if `new` compiled them in full.
+        let script: String = (900..1000)
+            .map(|n| format!("/\\w\\{{1,{n}\\}}/p\n"))
+            .collect();
+        let mut sed = Sed::new(&script).unwrap();
+        assert!(sed.sandbox(true).eval("x\n").is_err());
+        // The rest of the script is still checked.
+        assert!(Sed::new(&format!("{script}/[/p")).is_err());
+        assert!(Sed::new(&format!("{script}/[b-a]/p")).is_err());
+        assert!(Sed::new(&format!("{script}b nowhere")).is_err());
+        // A big regex still works outside the sandbox.
+        assert_eq!(eval(r"s/\w\{1,255\}/x/", "ab\n").unwrap(), "x\n");
     }
 
     #[test]
