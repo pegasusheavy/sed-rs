@@ -35,6 +35,11 @@ const DEFAULT_LINE_LENGTH: usize = 70;
 /// `[[:alnum:]]\{1,255\}`.
 const REGEX_SIZE_LIMIT: usize = 256 << 20;
 
+/// The same for a sandboxed script, which may not be trusted: the regex
+/// crate's default for one regex, and a limit on all of them together.
+const SANDBOX_REGEX_SIZE_LIMIT: usize = 10 << 20;
+const SANDBOX_TOTAL_REGEX_SIZE: usize = 64 << 20;
+
 // ---------------------------------------------------------------------------
 // Compiled command representation
 // ---------------------------------------------------------------------------
@@ -430,6 +435,7 @@ impl Engine {
         let mut compiler = Compiler {
             extended: options.extended_regexp,
             sandbox: options.sandbox,
+            sandbox_regex_budget: SANDBOX_TOTAL_REGEX_SIZE,
             null_data: options.null_data,
             posix: options.posix,
             commands: Vec::new(),
@@ -508,7 +514,7 @@ impl Engine {
         })
     }
 
-    fn close_run(ctx: &mut RunCtx) -> Result<()> {
+    fn flush_wfiles(ctx: &mut RunCtx) -> Result<()> {
         for w in &mut ctx.wfiles {
             w.flush()?;
         }
@@ -574,7 +580,7 @@ impl Engine {
         }
 
         out.flush()?;
-        Self::close_run(&mut ctx)?;
+        Self::flush_wfiles(&mut ctx)?;
         Ok(exit_status(quit, ctx.bad_input))
     }
 
@@ -647,6 +653,9 @@ impl Engine {
             // After a `q` the original is still open, and Windows doesn't
             // replace an open file.
             drop(input);
+            // Lines that `w` took out of this file must be safe before the
+            // file is replaced.
+            Self::flush_wfiles(&mut ctx)?;
 
             if !backup_suffix.is_empty() {
                 let backup = backup_name(path, backup_suffix);
@@ -664,7 +673,6 @@ impl Engine {
                 break;
             }
         }
-        Self::close_run(&mut ctx)?;
         Ok(exit_status(quit, ctx.bad_input))
     }
 
@@ -703,7 +711,7 @@ impl Engine {
         let mut out = Output::new(writer, self.delimiter(), self.unbuffered);
         self.process_input(&mut input, &mut out, &mut ctx)?;
         out.flush()?;
-        Self::close_run(&mut ctx)?;
+        Self::flush_wfiles(&mut ctx)?;
         Ok(())
     }
 
@@ -2218,6 +2226,8 @@ type Unresolved = (CompiledSedCommand, Option<String>);
 struct Compiler {
     extended: bool,
     sandbox: bool,
+    /// What is left of `SANDBOX_TOTAL_REGEX_SIZE`.
+    sandbox_regex_budget: usize,
     null_data: bool,
     posix: bool,
     commands: Vec<Unresolved>,
@@ -2333,7 +2343,8 @@ impl Compiler {
             posix: self.posix,
         };
         let translated = translate_pattern_full(pattern, syntax).map_err(Error::Parse)?;
-        let re = RegexBuilder::new(&translated.regex)
+        let mut builder = RegexBuilder::new(&translated.regex);
+        builder
             .case_insensitive(case_insensitive)
             // With -z, GNU's `M` anchors `^`/`$` at NULs, not newlines (and
             // `.` and `[^...]` stop at both: see translate_pattern_mode).
@@ -2342,9 +2353,12 @@ impl Compiler {
             // In sed the pattern space is one string: `.` matches the
             // newlines that `N` and `G` put into it, except in multi-line
             // (`M`) mode, where each line is matched on its own (GNU).
-            .dot_matches_new_line(!multiline)
-            .size_limit(REGEX_SIZE_LIMIT)
-            .build()?;
+            .dot_matches_new_line(!multiline);
+        let re = if self.sandbox {
+            self.build_within_budget(&mut builder)?
+        } else {
+            builder.size_limit(REGEX_SIZE_LIMIT).build()?
+        };
         self.regexes.push(SedRegex {
             re,
             char_steps: translated.char_steps || case_insensitive,
@@ -2352,6 +2366,30 @@ impl Compiler {
             from_address: false,
         });
         Ok(Some(self.regexes.len() - 1))
+    }
+
+    /// Build a regex of a sandboxed script and take its size off the budget.
+    /// The regex crate doesn't tell the size, so this finds the smallest of
+    /// a few limits that the regex fits in.
+    fn build_within_budget(&mut self, builder: &mut RegexBuilder) -> Result<Regex> {
+        let most = SANDBOX_REGEX_SIZE_LIMIT.min(self.sandbox_regex_budget);
+        let mut limit = most.min(4 << 10);
+        loop {
+            match builder.size_limit(limit).build() {
+                Err(regex::Error::CompiledTooBig(_)) if limit < most => {
+                    limit = most.min(limit * 4);
+                }
+                Err(regex::Error::CompiledTooBig(_)) => {
+                    return Err(Error::Parse(
+                        "regular expressions too big for sandbox mode".into(),
+                    ));
+                }
+                built => {
+                    self.sandbox_regex_budget -= limit;
+                    return Ok(built?);
+                }
+            }
+        }
     }
 
     fn compile_address_range(&mut self, range: AddressRange) -> Result<CompiledAddressRange> {
@@ -4606,6 +4644,44 @@ mod tests {
     }
 
     // -- sandbox --
+
+    #[test]
+    fn sandbox_limits_the_size_of_regexes() {
+        let compile = |script: &str, sandbox| {
+            let options = Options {
+                sandbox,
+                ..Options::default()
+            };
+            Engine::new(command::parse(script).unwrap(), &options).map(|_| ())
+        };
+        // One regex that is too big, and many that are too big together.
+        let big = r"s/\w\{1,255\}/x/";
+        assert!(compile(big, false).is_ok());
+        assert!(compile(big, true).is_err());
+        let many = vec![r"s/\w\{1,20\}/x/"; 200].join("\n");
+        assert!(compile(&many[..many.find('\n').unwrap()], true).is_ok());
+        assert!(compile(&many, true).is_err());
+        // An ordinary long script is fine.
+        let long = vec!["/^foo *=/s/[a-z]*$/bar/g"; 2000].join("\n");
+        assert!(compile(&long, true).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn in_place_keeps_the_file_when_w_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        fs::write(&path, "keep\nsecret\n").unwrap();
+        let commands = command::parse("/secret/{w /dev/full\nd}").unwrap();
+        let engine = Engine::new(commands, &Options::default()).unwrap();
+        assert!(
+            engine
+                .run_in_place(std::slice::from_ref(&path), ".bak")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep\nsecret\n");
+        assert!(!dir.path().join("f.bak").exists());
+    }
 
     #[test]
     fn sandbox_rejects_e_r_w() {
