@@ -155,13 +155,48 @@ enum Flow {
 /// A compiled regex.
 struct SedRegex {
     re: Regex,
-    /// An empty match can't fall inside a UTF-8 character (GNU, for some
+    /// A match can't start inside a UTF-8 character (GNU, for some
     /// patterns): see `bre::Translated::char_steps`.
     char_steps: bool,
     /// How many groups the sed pattern has.
     groups: usize,
     /// It belongs to an address, not to an `s`.
     from_address: bool,
+}
+
+impl SedRegex {
+    /// Whether GNU sed wouldn't look for a match at `start`, because it is
+    /// inside a UTF-8 character. (A match may still end inside one: `\xc3`
+    /// is the first byte of `é`.)
+    fn skips(&self, text: &[u8], start: usize) -> bool {
+        self.char_steps && inside_utf8_char(text, start)
+    }
+
+    /// The first match starting at `from` or later.
+    fn captures_at<'t>(&self, text: &'t [u8], mut from: usize) -> Option<Captures<'t>> {
+        loop {
+            let captures = self.re.captures_at(text, from)?;
+            let start = captures.get(0)?.start();
+            if !self.skips(text, start) {
+                return Some(captures);
+            }
+            from = start + 1;
+        }
+    }
+
+    fn is_match(&self, text: &[u8]) -> bool {
+        if !self.char_steps || text.is_ascii() {
+            return self.re.is_match(text);
+        }
+        let mut from = 0;
+        while let Some(m) = self.re.find_at(text, from) {
+            if !self.skips(text, m.start()) {
+                return true;
+            }
+            from = m.start() + 1;
+        }
+        false
+    }
 }
 
 pub struct Engine {
@@ -857,8 +892,7 @@ impl Engine {
                     }
                 }
                 if let Some(result) = apply_substitution(
-                    &regex.re,
-                    regex.char_steps,
+                    regex,
                     &state.pattern_space,
                     &sub.replacement,
                     sub.global,
@@ -1246,7 +1280,7 @@ impl Engine {
             CompiledAddress::Last => input.is_last()?,
             CompiledAddress::Regex(r) => {
                 let re = self.regex(*r, state)?;
-                re.re.is_match(&state.pattern_space)
+                re.is_match(&state.pattern_space)
             }
             CompiledAddress::Step { first, step } => {
                 state.line_number >= *first && (state.line_number - first) % step == 0
@@ -1957,8 +1991,7 @@ fn inside_utf8_char(text: &[u8], pos: usize) -> bool {
 /// Apply a sed-style substitution. Returns the new pattern space, or
 /// `None` if nothing was replaced.
 fn apply_substitution(
-    regex: &Regex,
-    char_steps: bool,
+    regex: &SedRegex,
     text: &[u8],
     replacement: &[ReplacePart],
     global: bool,
@@ -1968,21 +2001,22 @@ fn apply_substitution(
     let mut last_end = 0;
     let mut match_count: usize = 0;
     let mut made_substitution = false;
-    // End of the previous non-empty match: an empty match right there is
-    // not a new match (POSIX/GNU: `s/a*/x/g` on `baaac` gives `xbxcx`).
-    let mut prev_nonempty_end = None;
+    let mut search_from = 0;
+    let mut prev_end = None;
 
-    for captures in regex.captures_iter(text) {
+    while let Some(captures) = regex.captures_at(text, search_from) {
         let whole = captures.get(0).expect("group 0 always participates");
-        if whole.is_empty() && prev_nonempty_end == Some(whole.start()) {
+        // An empty match right after the previous match is not a new one
+        // (POSIX/GNU: `s/a*/x/g` on `baaac` gives `xbxcx`).
+        if whole.is_empty() && prev_end == Some(whole.end()) {
+            search_from = whole.end() + 1;
+            if search_from > text.len() {
+                break;
+            }
             continue;
         }
-        if whole.is_empty() && char_steps && inside_utf8_char(text, whole.start()) {
-            continue;
-        }
-        if !whole.is_empty() {
-            prev_nonempty_end = Some(whole.end());
-        }
+        search_from = whole.end();
+        prev_end = Some(whole.end());
         match_count += 1;
 
         let should_replace = match nth {
@@ -4217,6 +4251,28 @@ mod tests {
             );
         }
         assert_eq!(run_sed(r"s/\x5c\t/Y/", "a\tb\n"), "aYb\n");
+    }
+
+    #[test]
+    fn raw_bytes_do_not_split_characters_in_character_steps() {
+        // GNU sed 4.9 in a UTF-8 locale. 0xA9 is the second byte of `é`.
+        for script in [
+            r"s/\xa9/-/I",
+            r"s/\xa9 \w/-/",
+            r"/\xa9/Id",
+            r"s/\xa3[a-c]/-/",
+            r"/\xa3[a-c]/d",
+        ] {
+            assert_eq!(run_sed(script, "é ãc\n"), "é ãc\n", "{script}");
+        }
+        // Other patterns go a byte at a time, and a stray byte is its own.
+        assert_eq!(run_sed_bytes(r"s/\xa9/-/", "é\n".as_bytes()), b"\xc3-\n");
+        assert_eq!(
+            run_sed_bytes(r"s/\xa9/-/I", b"\xc3\xa9\xa9\n"),
+            b"\xc3\xa9-\n"
+        );
+        assert_eq!(run_sed_bytes(r"s/\xc3/-/I", "é\n".as_bytes()), b"-\xa9\n");
+        assert_eq!(run_sed("s/[[=a=]1]\\?/-/g", "é ãc\n"), "-é- -ã-c-\n");
     }
 
     #[test]

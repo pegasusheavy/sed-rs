@@ -343,8 +343,8 @@ pub(crate) struct Translated {
     /// The Rust regex.
     pub regex: String,
     /// Whether GNU sed (glibc) matches the pattern a character at a time
-    /// rather than a byte at a time, so that an empty match can't fall
-    /// inside a multibyte character. glibc's `optimize_utf8` runs a
+    /// rather than a byte at a time, so that a match can't start inside a
+    /// multibyte character. glibc's `optimize_utf8` runs a
     /// pattern byte-wise when it holds only ASCII-safe pieces: literals,
     /// line and buffer anchors, `.`, and bracket expressions of single
     /// ASCII characters. Word anchors, `\w \W \s \S` and other bracket
@@ -640,8 +640,9 @@ fn is_zero_interval(q: &str) -> bool {
 }
 
 /// Whether a bracket expression (`[` to `]` inclusive) is one glibc keeps
-/// byte-wise in UTF-8: not negated, and only single ASCII characters (no
-/// ranges, no `[:class:]`); see [`Translated::char_steps`].
+/// byte-wise in UTF-8: not negated, and only single ASCII characters, `[.c.]`
+/// included (no ranges, no `[:class:]` or `[=c=]`); see
+/// [`Translated::char_steps`].
 fn is_simple_bracket(bracket: &[char]) -> bool {
     let Some(inner) = bracket.get(1..bracket.len().saturating_sub(1)) else {
         return false;
@@ -649,20 +650,27 @@ fn is_simple_bracket(bracket: &[char]) -> bool {
     if inner.first() == Some(&'^') || inner.iter().any(|c| !c.is_ascii()) {
         return false;
     }
-    if inner.windows(2).any(|w| w == ['[', ':']) {
-        return false;
+    // Each member, and whether it is a bare `-`, which makes a range when it
+    // is between two others.
+    let mut dashes = Vec::new();
+    let mut rest = inner;
+    while let [c, tail @ ..] = rest {
+        rest = match (c, tail) {
+            ('[', [':' | '=', ..]) => return false,
+            ('[', ['.', _, '.', ']', after @ ..]) => {
+                dashes.push(false);
+                after
+            }
+            _ => {
+                dashes.push(*c == '-');
+                tail
+            }
+        };
     }
-    // A `-` between two members is a range (a leading `]` is a member).
-    let body = if inner.first() == Some(&']') {
-        &inner[1..]
-    } else {
-        inner
-    };
-    !body
+    !dashes
         .iter()
         .enumerate()
-        .any(|(k, &c)| c == '-' && k > 0 && k + 1 < body.len())
-        && !(inner.first() == Some(&']') && body.first() == Some(&'-') && body.len() > 1)
+        .any(|(k, &dash)| dash && k > 0 && k + 1 < dashes.len())
 }
 
 /// Translate a bracket expression starting at `chars[*i] == '['`, leaving

@@ -787,26 +787,39 @@ impl Parser {
     /// escapes (`\t`, `\xHH`, ...) are decoded; any other escaped character
     /// stands for itself.
     fn parse_transliterate_side(&mut self, delim: char) -> Result<Vec<Vec<u8>>> {
-        let mut s = String::new();
+        // Find the end first: the delimiter ends the side even after a `\c`,
+        // and an escaped one or an escaped newline is just that character.
+        let mut side = Vec::new();
         loop {
             match self.advance() {
                 None | Some('\n') => return err("unterminated `y' command"),
-                Some(c) if c == delim => return Ok(characters(&s)),
+                Some(c) if c == delim => break,
                 Some('\\') if self.at_piece_end() => return err("unterminated `y' command"),
                 Some('\\') => match self.advance() {
                     None => return err("unterminated `y' command"),
-                    Some(c) if c == delim => s.push(c),
-                    // An escaped newline is a newline before `\c` sees it:
-                    // control-newline is `J` (GNU).
-                    Some('c') if self.looking_at("\\\n") => {
-                        self.pos += 2;
-                        s.push('J');
-                    }
-                    Some(c) => s.push(self.decode_char_escape(c)?),
+                    Some(c) if c == delim || c == '\n' => side.push(c),
+                    Some(c) => side.extend(['\\', c]),
                 },
-                Some(c) => s.push(c),
+                Some(c) => side.push(c),
             }
         }
+        let mut s = String::new();
+        let mut i = 0;
+        while i < side.len() {
+            let c = side[i];
+            i += 1;
+            match side.get(i) {
+                Some(&escaped) if c == '\\' => {
+                    i += 1;
+                    // A `\c` with nothing after it is nothing (GNU).
+                    if escaped != 'c' || i < side.len() {
+                        s.push(decode_char_escape(&side, &mut i, escaped)?);
+                    }
+                }
+                _ => s.push(c),
+            }
+        }
+        Ok(characters(&s))
     }
 
     /// Whether the backslash of a `\c\` about to be read is the last
@@ -827,48 +840,6 @@ impl Parser {
     /// Whether the next char is the newline that ends a script piece.
     fn at_piece_end(&self) -> bool {
         self.peek() == Some('\n') && self.chunk_ends.contains(&self.pos)
-    }
-
-    /// Decode the character after a backslash in text that is not a regex:
-    /// GNU's `\a \f \n \r \t \v`, `\cX`, `\dNNN`, `\oNNN` and `\xHH`; any
-    /// other character stands for itself (so `\\` is a backslash).
-    fn decode_char_escape(&mut self, c: char) -> Result<char> {
-        Ok(match c {
-            'a' => '\x07',
-            'f' => '\x0C',
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'v' => '\x0B',
-            'c' => {
-                let mut i = self.pos;
-                match parse_control(&self.chars, &mut i)
-                    .map_err(Error::Parse)?
-                    .and_then(char::from_u32)
-                {
-                    Some(ch) => {
-                        self.pos = i;
-                        ch
-                    }
-                    None => 'c',
-                }
-            }
-            'x' | 'o' | 'd' => {
-                let mut i = self.pos;
-                match parse_escape_value(c, &self.chars, &mut i) {
-                    Some(v) => {
-                        self.pos = i;
-                        // Values up to 0xFF are bytes, as in GNU sed.
-                        match u8::try_from(v) {
-                            Ok(b) if b >= 0x80 => crate::raw::raw_char(b),
-                            _ => char::from_u32(v).unwrap_or(c),
-                        }
-                    }
-                    None => c,
-                }
-            }
-            other => other,
-        })
     }
 
     /// Parse content between delimiters for s/// replacement strings.
@@ -1093,7 +1064,7 @@ impl Parser {
                         text.push_str(if self.peek().is_none() { "\\c" } else { "J" });
                     }
                     Some(c) => {
-                        let ch = self.decode_char_escape(c)?;
+                        let ch = decode_char_escape(&self.chars, &mut self.pos, c)?;
                         text.push(ch);
                     }
                 },
@@ -1166,6 +1137,36 @@ impl Parser {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Decode the character `c` after a backslash in text that is not a regex,
+/// with `*i` just after it: GNU's `\a \f \n \r \t \v`, `\cX`, `\dNNN`,
+/// `\oNNN` and `\xHH`; any other character stands for itself (so `\\` is a
+/// backslash).
+fn decode_char_escape(chars: &[char], i: &mut usize, c: char) -> Result<char> {
+    let mut after = *i;
+    let value = match c {
+        'a' => return Ok('\x07'),
+        'f' => return Ok('\x0C'),
+        'n' => return Ok('\n'),
+        'r' => return Ok('\r'),
+        't' => return Ok('\t'),
+        'v' => return Ok('\x0B'),
+        'c' => parse_control(chars, &mut after).map_err(Error::Parse)?,
+        'x' | 'o' | 'd' => parse_escape_value(c, chars, &mut after),
+        _ => None,
+    };
+    Ok(match value {
+        Some(v) => {
+            *i = after;
+            // Values up to 0xFF are bytes, as in GNU sed.
+            match u8::try_from(v) {
+                Ok(b) if b >= 0x80 => crate::raw::raw_char(b),
+                _ => char::from_u32(v).unwrap_or(c),
+            }
+        }
+        None => c,
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -1766,6 +1767,20 @@ mod tests {
             assert!(parse(script).is_err(), "{script:?}");
         }
         assert!(parse_chunks("s/a/b/\r\n", &[7]).is_err());
+    }
+
+    #[test]
+    fn transliterate_ends_before_escapes_are_decoded() {
+        // GNU sed 4.9: the delimiter after `\c` still ends the side.
+        for script in [r"y/a/\c//", r"y,a,\c,,", r"y/a/\c/", r"y/\c//a/"] {
+            assert!(parse(script).is_err(), "{script}");
+        }
+        assert!(parse(r"y//\c/").is_ok());
+        let cmds = parse(r"y/a/\c\//").unwrap();
+        assert!(matches!(
+            &cmds[0].command,
+            Command::Transliterate { to, .. } if *to == [b"o".to_vec()]
+        ));
     }
 
     #[test]
