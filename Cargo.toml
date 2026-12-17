@@ -1,13 +1,12 @@
 [package]
 name = "sed-rs"
-version = "2.0.1"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
 description = "A GNU-compatible sed implementation in Rust, powered by sd's regex engine"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinnjr/sed-rs"
-homepage = "https://github.com/quinnjr/sed-rs"
 documentation = "https://docs.rs/sed-rs"
 readme = "README.md"
 categories = ["command-line-utilities", "text-processing"]
@@ -29,6 +28,10 @@ regex = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 thiserror = "2"
 tempfile = "3"
+
+# Access control lists are kept by `-i`.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 opt-level = 3
